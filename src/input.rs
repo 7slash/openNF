@@ -1,9 +1,9 @@
 //! A single-line field for search and catalog annotations.
 use gpui::{
     Action, App, Bounds, ClipboardItem, ElementInputHandler, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
-    Role, ShapedLine, SharedString, Task, TextAlign, TextRun, UTF16Selection, Window, canvas, div,
-    fill, point, prelude::*, px, rgb, size,
+    FocusHandle, Focusable, KeyBinding, MenuItem, MouseButton, MouseDownEvent, MouseMoveEvent,
+    OsAction, Pixels, Point, Role, ShapedLine, SharedString, Task, TextAlign, TextRun,
+    UTF16Selection, Window, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 use std::{collections::VecDeque, ops::Range, time::Duration};
 use unicode_segmentation::UnicodeSegmentation;
@@ -42,22 +42,43 @@ enum FieldKey {
 
 const CONTEXT: &str = "TextField";
 
+// The focused field gets the first chance to handle these actions. When no
+// field has focus the same shortcuts operate on the catalog selection.
+gpui::actions!(
+    opennf,
+    [CopySelection, SelectEverything, UndoEdit, RedoEdit]
+);
+
+pub(crate) fn edit_items() -> [MenuItem; 7] {
+    [
+        MenuItem::os_action("Undo", UndoEdit, OsAction::Undo),
+        MenuItem::os_action("Redo", RedoEdit, OsAction::Redo),
+        MenuItem::separator(),
+        MenuItem::os_action("Cut", FieldKey::Cut, OsAction::Cut),
+        MenuItem::os_action("Copy", CopySelection, OsAction::Copy),
+        MenuItem::os_action("Paste", FieldKey::Paste, OsAction::Paste),
+        MenuItem::os_action("Select All", SelectEverything, OsAction::SelectAll),
+    ]
+}
+
 pub fn bind(cx: &mut App) {
     use Destination::*;
     use FieldKey::*;
     let mac = cfg!(target_os = "macos");
     let shortcut = |apple, other| if mac { apple } else { other };
+    cx.bind_keys([
+        KeyBinding::new(shortcut("cmd-a", "ctrl-a"), SelectEverything, None),
+        KeyBinding::new(shortcut("cmd-c", "ctrl-c"), CopySelection, None),
+        KeyBinding::new(shortcut("cmd-z", "ctrl-z"), UndoEdit, None),
+        KeyBinding::new(shortcut("cmd-shift-z", "ctrl-shift-z"), RedoEdit, None),
+    ]);
     let mut bindings = vec![
         ("backspace", Delete(Left)),
         ("delete", Delete(Right)),
         ("enter", Submit),
         ("escape", Cancel),
-        (shortcut("cmd-a", "ctrl-a"), SelectAll),
-        (shortcut("cmd-c", "ctrl-c"), Copy),
         (shortcut("cmd-x", "ctrl-x"), Cut),
         (shortcut("cmd-v", "ctrl-v"), Paste),
-        (shortcut("cmd-z", "ctrl-z"), Undo),
-        (shortcut("cmd-shift-z", "ctrl-shift-z"), Redo),
         (
             shortcut("alt-backspace", "ctrl-backspace"),
             Delete(PreviousWord),
@@ -86,12 +107,16 @@ pub fn bind(cx: &mut App) {
         bindings.extend([
             ("cmd-left", Move(Start, false)),
             ("cmd-right", Move(End, false)),
+            ("cmd-up", Move(Start, false)),
+            ("cmd-down", Move(End, false)),
             ("cmd-shift-left", Move(Start, true)),
             ("cmd-shift-right", Move(End, true)),
+            ("cmd-shift-up", Move(Start, true)),
+            ("cmd-shift-down", Move(End, true)),
             ("cmd-backspace", Delete(Start)),
         ]);
     } else {
-        bindings.push(("ctrl-y", Redo));
+        cx.bind_keys([KeyBinding::new("ctrl-y", RedoEdit, None)]);
     }
     cx.bind_keys(
         bindings
@@ -487,6 +512,12 @@ impl Render for TextField {
             .overflow_hidden()
             .cursor_text()
             .on_action(cx.listener(Self::key))
+            .on_action(cx.listener(|s, _: &CopySelection, w, cx| s.key(&FieldKey::Copy, w, cx)))
+            .on_action(
+                cx.listener(|s, _: &SelectEverything, w, cx| s.key(&FieldKey::SelectAll, w, cx)),
+            )
+            .on_action(cx.listener(|s, _: &UndoEdit, w, cx| s.key(&FieldKey::Undo, w, cx)))
+            .on_action(cx.listener(|s, _: &RedoEdit, w, cx| s.key(&FieldKey::Redo, w, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::click))
             .on_mouse_up(
                 MouseButton::Left,
@@ -645,6 +676,14 @@ mod tests {
         } else {
             "ctrl-z ctrl-a ctrl-c end ctrl-v"
         });
+        field.read_with(cx, |field, _| assert_eq!(field.text(), "📷!📷!"));
+        cx.dispatch_action(SelectEverything);
+        cx.dispatch_action(FieldKey::Cut);
+        field.read_with(cx, |field, _| assert!(field.text().is_empty()));
+        cx.dispatch_action(FieldKey::Paste);
+        cx.dispatch_action(UndoEdit);
+        field.read_with(cx, |field, _| assert!(field.text().is_empty()));
+        cx.dispatch_action(RedoEdit);
         field.read_with(cx, |field, _| assert_eq!(field.text(), "📷!📷!"));
     }
 

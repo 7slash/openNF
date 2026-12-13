@@ -1,6 +1,6 @@
 [package]
 name = "opennf"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 description = "An offline desktop catalog for files and volumes"
@@ -17,8 +17,13 @@ rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 unicode-segmentation = "1"
 zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
+# Keep the native layout and image paths optimized for interactive cargo run.
 [profile.dev]
 debug = 0
+opt-level = 1
+
+[profile.test]
+opt-level = 0
 
 [profile.release]
 strip = true

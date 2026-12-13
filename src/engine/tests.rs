@@ -2,14 +2,14 @@ use super::*;
 use std::{io::Write, sync::atomic::Ordering};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
-struct Fixture {
-    home: PathBuf,
-    root: PathBuf,
-    library: Library,
+pub(super) struct Fixture {
+    pub(super) home: PathBuf,
+    pub(super) root: PathBuf,
+    pub(super) library: Library,
 }
 
 impl Fixture {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
@@ -30,7 +30,7 @@ impl Fixture {
         })
     }
 
-    fn scan(&self) -> Result<Catalog> {
+    pub(super) fn scan(&self) -> Result<Catalog> {
         self.library.scan(
             &self.root,
             ScanOptions::default(),
@@ -311,5 +311,69 @@ fn previews_can_be_enabled_later_and_catalogs_stay_isolated() -> Result<()> {
     let remaining = f.library.items()?;
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].catalog_id, second.id);
+    Ok(())
+}
+
+#[test]
+fn collection_members_survive_rescan_and_prune_removed_items() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("one.txt"), "1")?;
+    fs::write(f.root.join("two.txt"), "2")?;
+    let catalog = f.scan()?;
+    let ids = f.library.items()?.into_iter().map(|i| i.id);
+    let (list, id) = f
+        .library
+        .edit_collection(&CollectionEdit::Create("  Reading  ".into()), ids)?;
+    assert_eq!(list[0].name, "Reading");
+    assert_eq!(list[0].members.len(), 2);
+    assert!(
+        f.library
+            .edit_collection(&CollectionEdit::Create("reading".into()), [])
+            .is_err()
+    );
+    f.library
+        .edit_collection(&CollectionEdit::Rename(id, "To read".into()), [])?;
+    fs::remove_file(f.root.join("two.txt"))?;
+    f.scan()?;
+    let reopened = Library::open(&f.home.join("data"))?;
+    let (_, items, list) = reopened.snapshot()?;
+    assert_eq!(list[0].name, "To read");
+    assert_eq!(list[0].members.len(), 1);
+    let item = items[0].id;
+    assert!(list[0].members.contains(&item));
+    let (list, _) = reopened.edit_collection(&CollectionEdit::Remove(id), [item])?;
+    assert!(list[0].members.is_empty());
+    reopened.edit_collection(&CollectionEdit::Add(id), [item, item])?;
+    reopened.remove(catalog.id)?;
+    assert!(reopened.snapshot()?.2[0].members.is_empty());
+    reopened.edit_collection(&CollectionEdit::Delete(id), [])?;
+    assert!(reopened.snapshot()?.2.is_empty());
+    assert!(f.root.join("one.txt").is_file());
+    Ok(())
+}
+
+#[test]
+fn batch_annotation_failure_rolls_back_every_item() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("one.txt"), "1")?;
+    fs::write(f.root.join("two.txt"), "2")?;
+    f.scan()?;
+    let records = f.library.items()?;
+    let mut changes = records.iter().map(Annotation::from).collect::<Vec<_>>();
+    changes[0].rating = 4;
+    changes[1].id = -1;
+    assert!(f.library.annotate_many(&changes).is_err());
+    assert!(f.library.items()?.iter().all(|i| i.rating == 0));
+    changes[1].id = records[1].id;
+    changes[1].favorite = true;
+    f.library.annotate_many(&changes)?;
+    assert_eq!(
+        f.library
+            .items()?
+            .iter()
+            .map(Annotation::from)
+            .collect::<Vec<_>>(),
+        changes
+    );
     Ok(())
 }

@@ -8,7 +8,7 @@ use std::{
     time::SystemTime,
 };
 
-struct Sandbox(PathBuf);
+pub(super) struct Sandbox(pub(super) PathBuf);
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
@@ -16,7 +16,9 @@ impl Drop for Sandbox {
     }
 }
 
-fn workspace(cx: &mut TestAppContext) -> (Sandbox, Entity<Workspace>, &mut VisualTestContext) {
+pub(super) fn workspace(
+    cx: &mut TestAppContext,
+) -> (Sandbox, Entity<Workspace>, &mut VisualTestContext) {
     let stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
@@ -206,9 +208,43 @@ fn refresh_scroll_and_remove_without_touching_originals(cx: &mut TestAppContext)
     });
     cx.run_until_parked();
     view.read_with(cx, |s, _| {
-        assert!(s.index.items.is_empty() && s.index.sources.is_empty())
+        assert!(s.index.items.is_empty() && s.index.sources.is_empty() && s.index.online.is_empty())
     });
     assert_eq!(fs::read_dir(source).unwrap().count(), 102);
+}
+
+#[gpui::test]
+fn gallery_scrolls_in_both_axes_without_changing_the_preview(cx: &mut TestAppContext) {
+    use gpui::{ScrollDelta, ScrollEvent, point};
+    let (home, view, cx) = workspace(cx);
+    for n in 0..24 {
+        fs::write(home.0.join(format!("source/new {n}.txt")), b"test").unwrap();
+    }
+    view.update_in(cx, |s, w, cx| s.command(Cmd::Refresh, w, cx));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    view.update_in(cx, |s, w, cx| s.command(Cmd::Mode(Mode::Gallery), w, cx));
+    cx.run_until_parked();
+    let strip = view.read_with(cx, |s, _| s.viewport());
+    let position = strip.bounds().center();
+    assert!(strip.max_offset().x > px(600.));
+    for (x, y) in [(0., -201.25), (-75., -2.)] {
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(x), px(y))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+    assert_eq!(strip.offset(), point(px(-276.25), px(0.)));
+    view.read_with(cx, |s, _| assert_eq!(s.selected, 0));
+    cx.simulate_keystrokes("end");
+    cx.run_until_parked();
+    assert_eq!(strip.offset().x, -strip.max_offset().x);
+    view.read_with(cx, |s, _| assert_eq!(s.selected, 25));
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    assert_eq!(strip.offset().x, px(0.));
 }
 
 #[gpui::test]
@@ -246,4 +282,269 @@ fn export_is_scoped_to_results_and_never_overwrites_a_file(cx: &mut TestAppConte
     });
     let text = fs::read_to_string(file).unwrap();
     assert!(text.contains("alpha.txt") && !text.contains("first.txt"));
+}
+
+const PRIMARY: &str = if cfg!(target_os = "macos") {
+    "cmd"
+} else {
+    "ctrl"
+};
+
+#[gpui::test]
+fn bulk_changes_preserve_notes_and_round_trip_through_history(cx: &mut TestAppContext) {
+    let (home, view, cx) = workspace(cx);
+    view.update_in(cx, |s, w, cx| s.command(Cmd::Edit, w, cx));
+    cx.simulate_input("travel");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("First copy");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("shift-right");
+    view.read_with(cx, |s, _| assert_eq!(s.selection_count(), 2));
+    // Queue the next write before the previous one completes.
+    view.update_in(cx, |s, w, cx| {
+        s.command(Cmd::Rate(4), w, cx);
+        s.command(Cmd::Favorite, w, cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert_eq!(s.index.favorites, 2);
+        assert!(s.index.items.iter().all(|i| i.rating == 4));
+        assert_eq!(s.selection_count(), 2);
+    });
+    cx.simulate_keystrokes(&format!("{PRIMARY}-t"));
+    cx.simulate_input("sky, SKY, travel");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert_eq!(s.index.tags["sky"], 2);
+        assert_eq!(s.index.tags["travel"], 2);
+        assert_eq!(
+            s.index
+                .items
+                .iter()
+                .filter(|i| i.note == "First copy")
+                .count(),
+            1
+        );
+    });
+    cx.simulate_keystrokes(&format!("{PRIMARY}-z"));
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert_eq!(s.index.tag_count(), 1);
+        assert_eq!(s.index.tags["travel"], 1);
+    });
+    cx.simulate_keystrokes(&format!("{PRIMARY}-shift-z"));
+    cx.run_until_parked();
+    cx.simulate_keystrokes(&format!("{PRIMARY}-c"));
+    cx.run_until_parked();
+    let copied = cx.read_from_clipboard().unwrap().text().unwrap();
+    assert!(copied.contains("alpha.txt") && copied.contains("first.txt"));
+    let lib = Library::open(&home.0.join("db")).unwrap();
+    let items = lib.items().unwrap();
+    assert!(
+        items
+            .iter()
+            .all(|i| i.tags.contains("sky") && i.favorite && i.rating == 4)
+    );
+    cx.simulate_keystrokes("escape");
+    view.read_with(cx, |s, _| assert_eq!(s.selection_count(), 1));
+}
+
+#[gpui::test]
+fn collections_across_search_and_navigation(cx: &mut TestAppContext) {
+    let (_home, view, cx) = workspace(cx);
+    cx.simulate_keystrokes(&format!("{PRIMARY}-a {PRIMARY}-shift-n"));
+    cx.simulate_input("Later");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let id = view.read_with(cx, |s, _| {
+        let c = &s.index.collections[0];
+        assert_eq!(c.name, "Later");
+        assert_eq!(c.members.len(), 2);
+        c.id
+    });
+    view.update_in(cx, |s, w, cx| {
+        s.command(Cmd::Scope(super::Scope::Collection(id)), w, cx)
+    });
+    cx.run_until_parked();
+    view.update_in(cx, |s, w, cx| {
+        assert_eq!(s.results.len(), 2);
+        s.command(Cmd::Membership(id, false), w, cx);
+    });
+    cx.run_until_parked();
+    view.update_in(cx, |s, w, cx| {
+        assert_eq!(s.current().unwrap().path, PathBuf::from("first.txt"));
+        assert_eq!(s.results.len(), 1);
+        s.command(Cmd::Locate, w, cx);
+        assert!(s.source().is_some());
+        assert_eq!(s.current().unwrap().path, PathBuf::from("first.txt"));
+        s.command(Cmd::Back, w, cx);
+        s.command(Cmd::Show(Dialog::DeleteCollection(id)), w, cx);
+        s.command(Cmd::DeleteCollection, w, cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert!(s.index.collections.is_empty());
+        assert_eq!(s.results.len(), 2);
+        assert!(
+            s.next
+                .iter()
+                .chain(&s.past)
+                .all(|l| l.location.scope != super::Scope::Collection(id))
+        );
+    });
+}
+
+#[gpui::test]
+fn relinking_requires_confirmation_and_preserves_cached_annotations(cx: &mut TestAppContext) {
+    let (home, view, cx) = workspace(cx);
+    cx.simulate_keystrokes("f");
+    cx.run_until_parked();
+    view.update_in(cx, |s, w, cx| s.command(Cmd::RenameCatalog, w, cx));
+    cx.simulate_keystrokes(&format!("{PRIMARY}-a"));
+    cx.simulate_input("Travel archive");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let original = view.read_with(cx, |s, _| {
+        assert_eq!(s.source().unwrap().name, "Travel archive");
+        s.source().unwrap().root.clone()
+    });
+    let dest = home.0.join("new-location");
+    fs::rename(&original, &dest).unwrap();
+    for confirm in [false, true] {
+        view.update_in(cx, |s, w, cx| s.command(Cmd::RelinkCatalog, w, cx));
+        cx.simulate_path_prompt_response(|_| Some(vec![dest.clone()]));
+        cx.run_until_parked();
+        view.update_in(cx, |s, w, cx| {
+            assert!(matches!(s.dialog, Some(Dialog::Relink(_))));
+            assert_eq!(s.source().unwrap().root, original);
+            s.command(
+                if confirm {
+                    Cmd::ApplyRelink
+                } else {
+                    Cmd::Dismiss
+                },
+                w,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+    }
+    view.read_with(cx, |s, _| {
+        assert_eq!(s.source().unwrap().root, dest.canonicalize().unwrap());
+        assert_eq!(s.source().unwrap().name, "Travel archive");
+        assert!(s.current().unwrap().favorite);
+    });
+}
+
+#[gpui::test]
+fn active_import_does_not_override_browsing(cx: &mut TestAppContext) {
+    let (home, view, cx) = workspace(cx);
+    let other = home.0.join("new");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("bill.txt"), "invoice").unwrap();
+    view.update_in(cx, |s, w, cx| {
+        s.scan(vec![other], Default::default(), cx);
+        s.command(Cmd::Search("alpha".into()), w, cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert_eq!(s.index.sources.len(), 2);
+        assert_eq!(s.loc.search, "alpha");
+        assert_eq!(s.results.len(), 1);
+    });
+}
+
+#[gpui::test]
+fn browsing_history_restores_viewport_independently_of_selection(cx: &mut TestAppContext) {
+    let (home, view, cx) = workspace(cx);
+    for n in 0..80 {
+        fs::write(home.0.join("source").join(format!("pic-{n}.txt")), "photo").unwrap();
+    }
+    view.update_in(cx, |s, w, cx| s.command(Cmd::Refresh, w, cx));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(&format!("{PRIMARY}-2 down"));
+    view.update(cx, |s, cx| {
+        s.set_viewport(gpui::point(px(0.), px(-691.5)));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.update_in(cx, |s, w, cx| {
+        s.command(Cmd::Scope(super::Scope::Favorites), w, cx)
+    });
+    cx.run_until_parked();
+    view.update_in(cx, |s, w, cx| s.command(Cmd::Back, w, cx));
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert_eq!(s.selected, 1);
+        assert_eq!(s.scroll.0.borrow().base_handle.offset().y, px(-691.5));
+    });
+}
+
+#[gpui::test]
+fn refresh_waits_for_the_open_editor_and_disarms_the_old_context_menu(cx: &mut TestAppContext) {
+    let (_home, view, cx) = workspace(cx);
+    view.update_in(cx, |s, w, cx| {
+        s.command(Cmd::Edit, w, cx);
+        s.reload(None, cx);
+        assert!(s.deferred_reload.is_some());
+    });
+    cx.simulate_input("Milky Way");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    view.update_in(cx, |s, w, cx| {
+        assert_eq!(s.current().unwrap().tags, "Milky Way");
+        assert!(!s.loading && s.deferred_reload.is_none());
+        s.command(Cmd::Show(Dialog::Context(Default::default())), w, cx);
+        s.reload(None, cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| assert!(s.dialog.is_none()));
+}
+
+#[gpui::test]
+fn selection_made_during_reload_tracks_ids_even_when_order_changes(cx: &mut TestAppContext) {
+    let (home, view, cx) = workspace(cx);
+    let source = home.0.join("source");
+    fs::write(source.join("000-first.txt"), "new").unwrap();
+    let lib = Library::open(&home.0.join("db")).unwrap();
+    lib.scan(
+        &source,
+        Default::default(),
+        &std::sync::atomic::AtomicBool::new(false),
+        |_, _| {},
+    )
+    .unwrap();
+    view.update(cx, |s, cx| {
+        s.reload(None, cx);
+        s.extend_selection(1);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert_eq!(s.selection_count(), 2);
+        assert!(!s.is_selected(0));
+        assert!(s.is_selected(1) && s.is_selected(2));
+        assert_eq!(s.current().unwrap().path, PathBuf::from("first.txt"));
+    });
+}
+
+#[gpui::test]
+fn sidebar_sections_persist_and_coexist_with_saved_searches(cx: &mut TestAppContext) {
+    let (home, view, cx) = workspace(cx);
+    view.update_in(cx, |s, w, cx| {
+        s.command(Cmd::Search("first".into()), w, cx);
+        s.command(Cmd::Bookmark, w, cx);
+    });
+    if cfg!(debug_assertions) {
+        for heading in ["CATALOGS", "COLLECTIONS", "FILE TYPES", "SAVED SEARCHES"] {
+            let pos = cx.debug_bounds(heading).unwrap().center();
+            cx.simulate_click(pos, Modifiers::none());
+            cx.run_until_parked();
+        }
+        let p = Settings::open(&home.0.join("db")).unwrap();
+        assert_eq!(p.get("sections"), "15");
+        assert_eq!(p.saved.len(), 1);
+    }
 }

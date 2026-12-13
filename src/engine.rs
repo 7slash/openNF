@@ -13,6 +13,10 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use crate::media::Kind;
 
 mod scan;
+mod sources;
+pub use sources::Relink;
+mod organize;
+pub use organize::{Annotation, Collection, CollectionEdit};
 #[cfg(test)]
 mod tests;
 
@@ -113,7 +117,8 @@ impl Library {
         let library = Self {
             dir: data_dir.canonicalize()?,
         };
-        library.connect()?.execute_batch(
+        let db = library.connect()?;
+        db.execute_batch(
             "PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS catalogs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, root BLOB UNIQUE NOT NULL,
@@ -122,6 +127,10 @@ impl Library {
                 bytes INTEGER NOT NULL, skipped INTEGER NOT NULL,
                 hidden INTEGER NOT NULL, previews INTEGER NOT NULL,
                 archives INTEGER NOT NULL, max_depth INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS catalog_names (
+                catalog_id INTEGER PRIMARY KEY REFERENCES catalogs(id) ON DELETE CASCADE,
+                name TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -135,6 +144,7 @@ impl Library {
                 UNIQUE(catalog_id, path)
              );",
         )?;
+        db.execute_batch(organize::SCHEMA)?;
         Ok(library)
     }
 
@@ -151,24 +161,30 @@ impl Library {
 
     /// Hold one read transaction so another process cannot publish a scan
     /// between reading the sources and reading the items that refer to them.
-    pub(crate) fn snapshot(&self) -> Result<(Vec<Catalog>, Vec<Item>)> {
+    pub(crate) fn snapshot(&self) -> Result<(Vec<Catalog>, Vec<Item>, Vec<Collection>)> {
         let mut db = self.connect()?;
         let tx = db.transaction()?;
-        let pair = (Self::read_catalogs(&tx)?, self.read_items(&tx)?);
+        let pair = (
+            Self::read_catalogs(&tx)?,
+            self.read_items(&tx)?,
+            Self::read_collections(&tx)?,
+        );
         tx.commit()?;
         Ok(pair)
     }
 
     fn read_catalogs(db: &Connection) -> Result<Vec<Catalog>> {
         let mut statement = db.prepare(
-            "SELECT id,root,scanned,item_count,bytes,skipped,hidden,previews,archives,max_depth
-             FROM catalogs ORDER BY id",
+            "SELECT id,root,scanned,item_count,bytes,skipped,hidden,previews,archives,max_depth,n.name
+             FROM catalogs LEFT JOIN catalog_names n ON catalogs.id=n.catalog_id ORDER BY id",
         )?;
         let rows = statement.query_map([], |row| {
             let root = decode(row.get(1)?);
             Ok(Catalog {
                 id: row.get(0)?,
-                name: source_name(&root),
+                name: row
+                    .get::<_, Option<String>>(10)?
+                    .unwrap_or_else(|| source_name(&root)),
                 root,
                 scanned: row.get(2)?,
                 count: row.get(3)?,
@@ -241,13 +257,13 @@ impl Library {
         tags: &str,
         note: &str,
     ) -> Result<()> {
-        ensure!(rating <= 5, "Ratings range from zero to five");
-        let updated = self.connect()?.execute(
-            "UPDATE items SET rating=?,favorite=?,tags=?,note=? WHERE id=?",
-            params![rating, favorite, tags, note, id],
-        )?;
-        ensure!(updated == 1, "This item is no longer in the catalog");
-        Ok(())
+        self.annotate_many([&Annotation {
+            id,
+            rating,
+            favorite,
+            tags: tags.into(),
+            note: note.into(),
+        }])
     }
 
     pub fn remove(&self, catalog_id: i64) -> Result<()> {

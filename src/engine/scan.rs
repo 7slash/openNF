@@ -166,6 +166,16 @@ pub(super) fn run(
                 options.hidden,options.previews,options.archives,options.max_depth],
         |row| row.get(0),
     )?;
+    if let Some(alias) = tx
+        .query_row(
+            "SELECT name FROM catalog_names WHERE catalog_id=?",
+            [catalog.id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        catalog.name = alias;
+    }
     let obsolete = tx
         .prepare(
             "SELECT i.thumbnail FROM items i LEFT JOIN staged s ON i.path=s.path
@@ -421,7 +431,7 @@ impl Scanner<'_> {
     }
 }
 
-fn is_link(meta: &Metadata) -> bool {
+pub(super) fn is_link(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

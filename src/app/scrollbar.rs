@@ -72,6 +72,7 @@ impl UniformListDecoration for Bar {
                             max,
                         };
                         let _ = view.update(cx, |s, cx| {
+                            s.motion.cancel();
                             drag.scroll(event.position.y, &s.scroll);
                             s.drag = Some(drag);
                             cx.notify();

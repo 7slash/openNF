@@ -37,15 +37,7 @@ fn bindings(cx: &mut App) {
         KeyBinding::new(if mac { "cmd-f" } else { "ctrl-f" }, Find, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.set_menus([
-        Menu::new("openNF").items([MenuItem::action("Quit openNF", Quit)]),
-        Menu::new("File").items([
-            MenuItem::action("Add Catalog…", AddCatalog),
-            MenuItem::action("Search", Find),
-            MenuItem::separator(),
-            MenuItem::action("Close Window", CloseWindow),
-        ]),
-    ]);
+    Workspace::bind_menus(cx);
 }
 fn main() -> anyhow::Result<()> {
     let dir = data_path()?;
@@ -76,6 +68,10 @@ fn main() -> anyhow::Result<()> {
                         appears_transparent: cfg!(target_os = "macos"),
                         traffic_light_position: Some(point(px(17.), px(19.))),
                     }),
+                    // Let the display link pace interactive scrolling, even when the
+                    // pointer is over an inactive window. Keep thermal protection.
+                    inactive_frame_interval: None,
+                    low_power_frame_interval: None,
                     window_min_size: Some(size(px(870.), px(560.))),
                     app_id: Some("local.opennf.desktop".to_string()),
                     ..Default::default()

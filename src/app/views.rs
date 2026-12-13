@@ -1,6 +1,6 @@
 use super::*;
 
-fn preview(item: &Item, icon_size: f32) -> Div {
+fn preview(cache: &Entity<cache::Previews>, item: &Item, icon_size: f32) -> Div {
     let (key, _, color) = kind_style(item.kind);
     let base = col()
         .size_full()
@@ -8,12 +8,7 @@ fn preview(item: &Item, icon_size: f32) -> Div {
         .justify_center()
         .overflow_hidden();
     if let Some(path) = &item.thumbnail {
-        return base.child(
-            img(path.clone())
-                .size_full()
-                .object_fit(ObjectFit::Contain)
-                .with_fallback(move || glyph(key, icon_size, color).into_any_element()),
-        );
+        return base.child(cache::thumbnail(cache, path.clone(), key, icon_size, color));
     }
     let suffix = ext(item);
     base.gap(px(7.)).child(glyph(key, icon_size, color)).when(
@@ -63,104 +58,90 @@ fn headers(width: f32) -> Vec<(Sort, f32)> {
     fields
 }
 
+// A column's child order depends only on its parent, current results and sort.
+// Discard it when the query changes, never on a scroll or image completion.
+pub(super) struct ChildColumn {
+    parent: i64,
+    rows: Option<Arc<Vec<usize>>>,
+    _task: Option<Task<()>>,
+}
+
 impl Workspace {
-    fn choose_item(&mut self, pos: usize, event: &ClickEvent, w: &mut Window, cx: &mut Cx) {
+    fn prepare_children(&mut self, cx: &mut Cx) {
+        let Some(item) = self.current().filter(|i| self.index.container(i)) else {
+            self.child_column = None;
+            return;
+        };
+        let parent = item.id;
+        if self
+            .child_column
+            .as_ref()
+            .is_some_and(|c| c.parent == parent)
+        {
+            return;
+        }
+        let index = self.index.clone();
+        let idx = self.results[self.selected];
+        let (sort, desc) = (self.sort, self.desc);
+        let job = cx.background_spawn(async move {
+            let item = &index.items[idx];
+            let mut rows = index.children(item.catalog_id, &item.path).to_owned();
+            index.sort(&mut rows, sort, desc);
+            Arc::new(rows)
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let rows = job.await;
+            let _ = this.update(cx, |s, cx| {
+                if let Some(col) = s.child_column.as_mut().filter(|c| c.parent == parent) {
+                    col.rows = Some(rows);
+                    cx.notify();
+                }
+            });
+        });
+        self.child_column = Some(ChildColumn {
+            parent,
+            rows: None,
+            _task: Some(task),
+        });
+    }
+
+    pub(super) fn choose_item(
+        &mut self,
+        pos: usize,
+        event: &ClickEvent,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
         self.focus.focus(w, cx);
-        self.step(pos);
-        if event.click_count() == 2 {
-            self.open(false, cx);
+        let keys = event.modifiers();
+        if keys.shift {
+            self.extend_selection(pos);
+        } else if keys.platform || keys.control {
+            self.toggle_selection(pos);
+        } else {
+            self.step(pos);
+            if event.click_count() == 2 && self.query.is_none() {
+                self.open(false, cx);
+            }
         }
         cx.notify();
     }
-    fn tile(&self, pos: usize, width: f32, height: f32, cx: &Cx) -> Stateful<Div> {
-        let item = &self.index.items[self.results[pos]];
-        let selected = self.selected == pos;
-        let caption = if self.index.container(item) {
-            item_count(self.index.children(item.catalog_id, &item.path).len())
-        } else {
-            byte_size(item.size)
-        };
-        let mut thumb = div()
-            .relative()
-            .w_full()
-            .h(px(height))
-            .flex_none()
-            .rounded(px(6.))
-            .overflow_hidden()
-            .bg(rgb(0x121317))
-            .border_2()
-            .border_color(rgb(if selected { 0x81a6ff } else { 0x27282e }))
-            .child(preview(item, (height * 0.38).min(52.)));
-        if item.favorite {
-            thumb = thumb.child(
-                row()
-                    .absolute()
-                    .right(px(6.))
-                    .top(px(6.))
-                    .size(px(22.))
-                    .rounded_full()
-                    .bg(rgba(0x15161ccd))
-                    .justify_center()
-                    .child(glyph("loved", 13., RED)),
-            );
-        }
-        if item.rating > 0 {
-            thumb = thumb.child(
-                row()
-                    .absolute()
-                    .left(px(5.))
-                    .bottom(px(5.))
-                    .rounded(px(4.))
-                    .px(px(4.))
-                    .py(px(3.))
-                    .bg(rgba(0x111215cd))
-                    .child(stars(item.rating)),
-            );
-        }
-        col()
-            .id(("tile", pos))
-            .w(px(width))
-            .flex_none()
-            .gap(px(5.))
-            .rounded(px(7.))
-            .p(px(4.))
-            .cursor_pointer()
-            .when(selected, |e| e.bg(rgb(0x273652)))
-            .hover(move |e| e.bg(rgb(if selected { ACTIVE } else { BAR })))
-            .child(thumb)
-            .child(
-                label(
-                    name(item).into_owned(),
-                    12.5,
-                    if selected { 0xffffff } else { TEXT },
-                )
-                .text_ellipsis_middle()
-                .px(px(3.)),
-            )
-            .child(
-                row()
-                    .px(px(3.))
-                    .pb(px(3.))
-                    .justify_between()
-                    .child(label(caption, 11., if selected { 0xadc3ee } else { FAINT }))
-                    .when(item.archived, |e| e.child(glyph("archive", 13., GOLD)))
-                    .when(!item.archived, |e| {
-                        e.child(label(item.kind.label(), 11., FAINT))
-                    }),
-            )
-            .on_click(cx.listener(move |s, event, w, cx| s.choose_item(pos, event, w, cx)))
-    }
-
     fn list_row(&self, pos: usize, width: f32, detail: bool, cx: &Cx) -> Stateful<Div> {
         let item = &self.index.items[self.results[pos]];
-        let selected = self.selected == pos;
+        let selected = self.is_selected(pos);
         let title = name(item).into_owned();
         let mut body = row()
             .id(("list-row", pos))
             .w_full()
             .px(px(15.))
             .gap(px(10.))
-            .h(px(if detail { 85. } else { 34. }))
+            .h(px(if detail {
+                if self.compact { 68. } else { 85. }
+            } else if self.compact {
+                26.
+            } else {
+                34.
+            }))
             .cursor_pointer()
             .bg(rgb(if selected {
                 ACTIVE
@@ -170,7 +151,7 @@ impl Workspace {
                 0x1b1c21
             }))
             .hover(move |s| s.bg(rgb(if selected { 0x34486b } else { BAR })))
-            .on_click(cx.listener(move |s, event, w, cx| s.choose_item(pos, event, w, cx)));
+            .map(|e| self.item_events(e, pos, cx));
         if detail {
             let source = self.index.source(item.catalog_id).map_or("", |c| &c.name);
             let mut info = format!(
@@ -186,13 +167,13 @@ impl Workspace {
             body = body
                 .child(
                     div()
-                        .w(px(82.))
-                        .h(px(66.))
+                        .w(px(if self.compact { 66. } else { 82. }))
+                        .h(px(if self.compact { 54. } else { 66. }))
                         .rounded(px(4.))
                         .bg(rgb(0x121317))
                         .overflow_hidden()
                         .flex_none()
-                        .child(preview(item, 30.)),
+                        .child(preview(&self.cache, item, 30.)),
                 )
                 .child(
                     col()
@@ -227,7 +208,7 @@ impl Workspace {
                                 .overflow_hidden()
                                 .flex_none()
                                 .rounded(px(3.))
-                                .child(preview(item, 17.)),
+                                .child(preview(&self.cache, item, 17.)),
                         )
                         .child(
                             label(title.clone(), 12.5, TEXT)
@@ -267,59 +248,71 @@ impl Workspace {
         body
     }
 
-    fn columns(&self, cx: &Cx) -> AnyElement {
-        let primary =
-            uniform_list(
-                "current-column",
-                self.results.len(),
-                cx.processor(|s, range: std::ops::Range<usize>, _, cx| {
-                    range
-                        .map(|pos| {
-                            let item = &s.index.items[s.results[pos]];
-                            let selected = s.selected == pos;
-                            row()
-                                .id(("col", pos))
-                                .px(px(10.))
-                                .gap(px(7.))
-                                .h(px(32.))
-                                .cursor_pointer()
-                                .w_full()
-                                .when(selected, |e| e.bg(rgb(ACTIVE)))
-                                .hover(move |e| e.bg(rgb(if selected { ACTIVE } else { BAR })))
-                                .child(div().size(px(20.)).flex_none().child(preview(item, 16.)))
-                                .child(
-                                    label(name(item).into_owned(), 12.5, TEXT)
-                                        .flex_1()
-                                        .text_ellipsis_middle(),
-                                )
-                                .when(s.index.container(item), |e| {
-                                    e.child(glyph("next", 12., SOFT))
-                                })
-                                .on_click(cx.listener(move |s, event, w, cx| {
-                                    s.choose_item(pos, event, w, cx)
-                                }))
-                        })
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .with_decoration(scrollbar::Bar(cx.weak_entity()))
-            .track_scroll(&self.scroll)
-            .h_full()
-            .w(relative(0.48));
+    fn columns(&mut self, cx: &mut Cx) -> AnyElement {
+        self.prepare_children(cx);
+        let primary = uniform_list(
+            "current-column",
+            self.results.len(),
+            cx.processor(|s, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|pos| {
+                        let item = &s.index.items[s.results[pos]];
+                        let selected = s.is_selected(pos);
+                        row()
+                            .id(("col", pos))
+                            .px(px(10.))
+                            .gap(px(7.))
+                            .h(px(32.))
+                            .cursor_pointer()
+                            .w_full()
+                            .when(selected, |e| e.bg(rgb(ACTIVE)))
+                            .hover(move |e| e.bg(rgb(if selected { ACTIVE } else { BAR })))
+                            .child(
+                                div()
+                                    .size(px(20.))
+                                    .flex_none()
+                                    .child(preview(&s.cache, item, 16.)),
+                            )
+                            .child(
+                                label(name(item).into_owned(), 12.5, TEXT)
+                                    .flex_1()
+                                    .text_ellipsis_middle(),
+                            )
+                            .when(s.index.container(item), |e| {
+                                e.child(glyph("next", 12., SOFT))
+                            })
+                            .map(|e| s.item_events(e, pos, cx))
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .with_decoration(scrollbar::Bar(cx.weak_entity()))
+        .h_full()
+        .w(relative(0.48));
+        let primary = self.motion.primary(primary, &self.scroll);
         let item = self.current().unwrap();
         let second = if self.index.container(item) {
             let folder = Scope::Folder(item.catalog_id, item.path.clone());
-            let mut children = self.index.children(item.catalog_id, &item.path).to_owned();
-            self.index.sort(&mut children, self.sort, self.desc);
+            let children = self.child_column.as_ref().and_then(|c| c.rows.clone());
+            let loading = children.is_none();
+            let children = children.unwrap_or_default();
             if children.is_empty() {
                 col()
                     .size_full()
                     .justify_center()
                     .items_center()
-                    .child(label("No indexed children", 12., FAINT))
+                    .child(label(
+                        if loading {
+                            "Loading folder…"
+                        } else {
+                            "No indexed children"
+                        },
+                        12.,
+                        FAINT,
+                    ))
                     .into_any_element()
             } else {
-                uniform_list(
+                let list = uniform_list(
                     ("contents", item.id as usize),
                     children.len(),
                     cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
@@ -336,7 +329,12 @@ impl Workspace {
                                     .cursor_pointer()
                                     .w_full()
                                     .hover(|e| e.bg(rgb(BAR)))
-                                    .child(div().size(px(20.)).flex_none().child(preview(i, 16.)))
+                                    .child(
+                                        div()
+                                            .size(px(20.))
+                                            .flex_none()
+                                            .child(preview(&s.cache, i, 16.)),
+                                    )
                                     .child(
                                         label(name(i).into_owned(), 12.5, TEXT)
                                             .flex_1()
@@ -353,8 +351,8 @@ impl Workspace {
                             .collect::<Vec<_>>()
                     }),
                 )
-                .size_full()
-                .into_any_element()
+                .size_full();
+                self.motion.secondary(list, item.id)
             }
         } else {
             col()
@@ -363,7 +361,12 @@ impl Workspace {
                 .size_full()
                 .justify_center()
                 .items_center()
-                .child(div().w_full().h(px(190.)).child(preview(item, 48.)))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(190.))
+                        .child(preview(&self.cache, item, 48.)),
+                )
                 .child(
                     bold(name(item).into_owned(), 13., TEXT)
                         .max_w_full()
@@ -393,84 +396,109 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn gallery(&self, width: f32, cx: &Cx) -> AnyElement {
-        let item = self.current().unwrap();
-        let num = (((width - 30.) / 92.).floor() as usize)
-            .max(1)
-            .min(self.results.len());
-        let start = self
-            .selected
-            .saturating_sub(num / 2)
-            .min(self.results.len() - num);
-        let mut strip = row()
-            .h(px(94.))
-            .w_full()
+    fn gallery(&mut self, width: f32, cx: &Cx) -> AnyElement {
+        // Position only the visible thumbnails inside a full-width scroll track.
+        // Moving the strip does not change the preview or the selection.
+        const STEP: f32 = 92.;
+        let total = STEP * self.results.len() as f32 + 24.;
+        let inset = 15. + (width - total).max(0.) / 2.;
+        let limit = (total - width).max(0.);
+        let mut left = f32::from(-self.filmstrip.offset().x).clamp(0., limit);
+        if std::mem::take(&mut self.reveal_thumbnail) {
+            let start = self.selected as f32 * STEP;
+            left = left
+                .min(start)
+                .max(start + STEP + 24. - width)
+                .clamp(0., limit);
+        }
+        self.filmstrip.set_offset(point(px(-left), px(0.)));
+        let start = ((left / STEP).floor() as usize).saturating_sub(1);
+        let end = (((left + width) / STEP).ceil() as usize + 1).min(self.results.len());
+        let mut track = div()
             .flex_none()
-            .justify_center()
-            .gap(px(6.))
-            .bg(rgb(PANEL))
-            .border_t_1()
-            .border_color(rgb(LINE));
-        for pos in start..start + num {
+            .relative()
+            .w(px(total.max(width)))
+            .h_full();
+        for pos in start..end {
             let thumb = &self.index.items[self.results[pos]];
-            strip = strip.child(
+            track = track.child(
                 row()
                     .id(("film", pos))
+                    .absolute()
+                    .top(px(14.))
+                    .left(px(inset + STEP * pos as f32))
                     .h(px(66.))
                     .w(px(86.))
                     .rounded(px(5.))
                     .border_2()
-                    .border_color(rgb(if pos == self.selected { ACCENT } else { LINE }))
+                    .border_color(rgb(if self.is_selected(pos) { ACCENT } else { LINE }))
                     .cursor_pointer()
                     .overflow_hidden()
                     .bg(rgb(0x131418))
                     .hover(|e| e.border_color(rgb(SOFT)))
-                    .child(preview(thumb, 25.))
-                    .on_click(cx.listener(move |s, event, w, cx| s.choose_item(pos, event, w, cx))),
+                    .child(preview(&self.cache, thumb, 25.))
+                    .map(|e| self.item_events(e, pos, cx)),
             );
         }
-        col()
-            .flex_1()
-            .min_h_0()
+        let strip = row()
+            .id("filmstrip")
+            .h(px(94.))
             .w_full()
-            .bg(rgb(0x121317))
-            .child(
-                row()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .p(px(12.))
-                    .gap(px(8.))
-                    .child(
-                        icon_btn("previous", "prev", "Previous", false)
-                            .on_click(click(Cmd::Step(-1), cx)),
-                    )
-                    .child(div().flex_1().min_w_0().h_full().child(preview(item, 76.)))
-                    .child(
-                        icon_btn("next-item", "next", "Next", false)
-                            .on_click(click(Cmd::Step(1), cx)),
-                    ),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .justify_center()
-                    .gap(px(14.))
-                    .h(px(46.))
-                    .flex_none()
-                    .child(
-                        label(name(item).into_owned(), 13., TEXT)
-                            .max_w(relative(0.7))
-                            .text_ellipsis_middle(),
-                    )
-                    .child(label(
-                        format!("{} / {}", self.selected + 1, self.results.len()),
-                        12.,
-                        FAINT,
-                    )),
-            )
-            .child(strip)
-            .into_any_element()
+            .flex_none()
+            .bg(rgb(PANEL))
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .overflow_x_scroll()
+            .track_scroll(&self.filmstrip)
+            .child(track);
+        let item = self.current().unwrap();
+        let panel =
+            col()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .bg(rgb(0x121317))
+                .child(
+                    row()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .p(px(12.))
+                        .gap(px(8.))
+                        .child(
+                            icon_btn("previous", "prev", "Previous", false)
+                                .on_click(click(Cmd::Step(-1), cx)),
+                        )
+                        .child(div().flex_1().min_w_0().h_full().child(preview(
+                            &self.cache,
+                            item,
+                            76.,
+                        )))
+                        .child(
+                            icon_btn("next-item", "next", "Next", false)
+                                .on_click(click(Cmd::Step(1), cx)),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .justify_center()
+                        .gap(px(14.))
+                        .h(px(46.))
+                        .flex_none()
+                        .child(
+                            label(name(item).into_owned(), 13., TEXT)
+                                .max_w(relative(0.7))
+                                .text_ellipsis_middle(),
+                        )
+                        .child(label(
+                            format!("{} / {}", self.selected + 1, self.results.len()),
+                            12.,
+                            FAINT,
+                        )),
+                )
+                .child(strip);
+        self.motion.gallery(panel, &self.filmstrip)
     }
 
     pub(super) fn content(&mut self, width: f32, cx: &mut Cx) -> AnyElement {
@@ -483,7 +511,7 @@ impl Workspace {
         };
         if self.columns != columns {
             self.columns = columns;
-            self.step(self.selected);
+            self.ensure_visible();
         }
         match self.mode {
             Mode::Columns => self.columns(cx),
@@ -491,7 +519,7 @@ impl Workspace {
             Mode::Grid => {
                 let tile_width = ((width - 20.) / columns as f32).floor() - 6.;
                 let height = (tile_width * 0.71).floor();
-                uniform_list(
+                let list = uniform_list(
                     "grid-items",
                     self.results.len().div_ceil(columns),
                     cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
@@ -502,7 +530,7 @@ impl Workspace {
                                     .w_full()
                                     .px(px(10.))
                                     .gap(px(6.))
-                                    .h(px(height + 69.))
+                                    .h(px(height + if s.grid_info { 62. } else { 45. }))
                                     .children(
                                         (start..(start + columns).min(s.results.len()))
                                             .map(|pos| s.tile(pos, tile_width, height, cx)),
@@ -514,9 +542,8 @@ impl Workspace {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .with_decoration(scrollbar::Bar(cx.weak_entity()))
-                .track_scroll(&self.scroll)
-                .into_any_element()
+                .with_decoration(scrollbar::Bar(cx.weak_entity()));
+                self.motion.primary(list, &self.scroll)
             }
             Mode::List | Mode::Details => {
                 let detail = self.mode == Mode::Details;
@@ -554,32 +581,171 @@ impl Workspace {
                     }
                     base = base.child(header);
                 }
-                base.child(
-                    uniform_list(
-                        if detail {
-                            "detailed-items"
-                        } else {
-                            "list-items"
-                        },
-                        self.results.len(),
-                        cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
-                            range
-                                .map(|pos| s.list_row(pos, width, detail, cx))
-                                .collect::<Vec<_>>()
-                        }),
-                    )
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .with_decoration(scrollbar::Bar(cx.weak_entity()))
-                    .track_scroll(&self.scroll),
+                let list = uniform_list(
+                    if detail {
+                        "detailed-items"
+                    } else {
+                        "list-items"
+                    },
+                    self.results.len(),
+                    cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .map(|pos| s.list_row(pos, width, detail, cx))
+                            .collect::<Vec<_>>()
+                    }),
                 )
-                .into_any_element()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .with_decoration(scrollbar::Bar(cx.weak_entity()));
+                base.child(self.motion.primary(list, &self.scroll))
+                    .into_any_element()
             }
         }
     }
 
+    fn selection_panel(&self, cx: &Cx) -> Div {
+        let mut ratings = row().gap(px(3.));
+        for i in 1..=5u8 {
+            ratings = ratings.child(
+                icon_btn(
+                    ("batch-rate", i as usize),
+                    "star",
+                    format!("Rate selection {i}"),
+                    false,
+                )
+                .on_click(click(Cmd::Rate(i), cx)),
+            );
+        }
+        // Keep this preview independent of selection size, including Select All.
+        let count = self.selection_count();
+        let mut positions: Vec<_> = self
+            .selection
+            .as_ref()
+            .unwrap()
+            .positions()
+            .take(4)
+            .collect();
+        positions.sort_unstable();
+        let thumb = |pos: usize| {
+            let item = &self.index.items[self.results[pos]];
+            div()
+                .rounded(px(5.))
+                .bg(rgb(0x15161a))
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .overflow_hidden()
+                .child(preview(&self.cache, item, 27.))
+        };
+        let mut thumbs = col().gap(px(4.)).w_full().flex_none();
+        for pair in positions.chunks(2) {
+            let mut cells = row()
+                .h(px(77.))
+                .gap(px(4.))
+                .w_full()
+                .children(pair.iter().copied().map(thumb));
+            if pair.len() == 1 {
+                cells = cells.child(div().flex_1());
+            }
+            thumbs = thumbs.child(cells);
+        }
+        let description = if count > 4 {
+            format!("Showing 4 of {count} selected items")
+        } else {
+            "Apply to the entire selection".into()
+        };
+        let mut body = col()
+            .id("many-items")
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h_0()
+            .p(px(15.))
+            .gap(px(14.))
+            .child(thumbs)
+            .child(bold(
+                format!("{} items selected", self.selection_count()),
+                16.,
+                TEXT,
+            ))
+            .child(label(description, 12., SOFT))
+            .child(
+                ratings.child(
+                    icon_btn("batch-clear", "close", "Clear ratings", false)
+                        .on_click(click(Cmd::Rate(0), cx)),
+                ),
+            )
+            .child(line());
+        for (id, title, icon, cmd) in [
+            (
+                "batch-organize",
+                "Add to Collection…",
+                "collection",
+                Cmd::Organize,
+            ),
+            ("batch-edit", "Edit Tags…", "tag", Cmd::Edit),
+            ("batch-fav", "Toggle Favorites", "heart", Cmd::Favorite),
+            ("batch-copy", "Copy Paths", "copy", Cmd::Copy),
+            (
+                "batch-export",
+                "Export Selection…",
+                "export",
+                Cmd::ExportSelection,
+            ),
+        ] {
+            body = body.child(
+                button(id, title, icon, false)
+                    .flex_none()
+                    .w_full()
+                    .justify_start()
+                    .on_click(click(cmd, cx)),
+            );
+        }
+        if let Scope::Collection(id) = self.loc.scope {
+            body = body.child(
+                button("remove-members", "Remove from Collection", "minus", false)
+                    .flex_none()
+                    .w_full()
+                    .justify_start()
+                    .on_click(click(Cmd::Membership(id, false), cx)),
+            );
+        }
+        col()
+            .flex_none()
+            .w(px(RIGHT))
+            .h_full()
+            .bg(rgb(PANEL))
+            .border_l_1()
+            .border_color(rgb(0x111216))
+            .child(
+                row()
+                    .h(px(49.))
+                    .px(px(15.))
+                    .flex_none()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .child(bold("Selection", 13., TEXT))
+                    .child(
+                        icon_btn("hide-info", "close", "Hide inspector", false)
+                            .size(px(23.))
+                            .on_click(click(Cmd::Inspector, cx)),
+                    ),
+            )
+            .child(self.motion.inspector(body, -1))
+            .child(
+                row().p(px(12.)).child(
+                    button("collapse-selection", "Keep Current Item", "minus", false)
+                        .flex_1()
+                        .on_click(click(Cmd::ClearSelection, cx)),
+                ),
+            )
+    }
+
     pub(super) fn inspector(&self, cx: &Cx) -> Div {
+        if self.selection_count() > 1 {
+            return self.selection_panel(cx);
+        }
         let item = self.current().unwrap();
         let source = self.index.source(item.catalog_id).unwrap();
         let online = self.index.online.contains(&source.id);
@@ -621,7 +787,7 @@ impl Workspace {
                     .rounded(px(6.))
                     .overflow_hidden()
                     .cursor_pointer()
-                    .child(preview(item, 48.))
+                    .child(preview(&self.cache, item, 48.))
                     .on_click(click(Cmd::Mode(Mode::Gallery), cx)),
             );
         }
@@ -733,7 +899,21 @@ impl Workspace {
                 );
             }
         }
-        let path = source.root.join(&item.path).to_string_lossy().into_owned();
+        content = content.child(
+            row()
+                .id("organize")
+                .debug_selector(|| "organize".into())
+                .gap(px(7.))
+                .py(px(4.))
+                .cursor_pointer()
+                .flex_none()
+                .child(glyph("collection", 15., ACCENT))
+                .child(label("Add to collection…", 12., ACCENT))
+                .on_click(click(Cmd::Organize, cx)),
+        );
+        let path = shell_path(source.root.join(&item.path))
+            .to_string_lossy()
+            .into_owned();
         content = content
             .child(line())
             .child(
@@ -783,7 +963,7 @@ impl Workspace {
                             .on_click(click(Cmd::Inspector, cx)),
                     ),
             )
-            .child(content)
+            .child(self.motion.inspector(content, item.id))
             .child(
                 row()
                     .p(px(13.))

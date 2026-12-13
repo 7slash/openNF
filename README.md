@@ -12,15 +12,31 @@ openNF is a local file catalog for folders, removable drives and mounted network
 2. Choose the folder depth, hidden file policy, ZIP indexing and preview settings. Turn off previews and ZIP indexing for a faster inventory of just the file system.
 3. Use **All Items** to search across sources. Select a catalog to browse its top level. Double-click a folder or indexed ZIP to go inside. The filter menu can include subfolders even when the search field is empty.
 4. Use the inspector to rate items, mark favorites, add comma-separated tags or write a note. These changes stay in the library. **Open** and **Reveal** use the original file when available.
-5. Select a catalog and use the circular arrow to refresh it. The **…** menu also offers CSV export for the current results and a confirmed **Remove catalog** action. Removal deletes that snapshot, cached previews and annotations, leaving the originals alone.
+5. Right-click a catalog to see its information, rename it, reconnect a moved source or refresh it. **Remove Catalog** asks for confirmation and deletes the snapshot, cached previews and annotations. The original files stay in place.
 
 Scans run in the background. Canceling a scan leaves the last committed snapshot intact. In a batch, earlier completed catalogs stay available. The scanner skips links, special files, its own data directory and inaccessible entries. The status bar reports skipped entries. A disconnected root or unexpectedly empty refresh of a nonempty catalog leaves the previous snapshot in place.
 
-**Refresh behavior matters.** The canonical source path identifies a catalog. Reconnect drives at their original mount paths and check the drive identity before refreshing. Annotations follow matching relative paths. Renamed, removed, inaccessible or newly excluded entries can lose annotations after a refresh. A different file at a reused path can inherit old annotations. Keep a backup of the library before a large reorganization.
+**Moved a drive or folder?** Choose **Catalog → Reconnect Catalog** and select the new root. Review the old and new locations and the match count before confirming. openNF samples up to 32 relative paths, checking file or folder type and file sizes. A match cannot prove the contents are identical. Reconnecting preserves the snapshot, previews and annotations. Refresh separately to index changes. **Rename Catalog** changes only its display name.
+
+**Before a refresh**, check the drive identity. Annotations and collection memberships follow matching relative paths. Renamed, removed, inaccessible or newly excluded entries can lose annotations after a refresh. A different file at a reused path can inherit old annotations. Keep a backup of the library before a large reorganization.
+
+## Set up the workspace
+
+Open **Settings** at the bottom of the sidebar or press **Cmd/Ctrl + comma**. Changes save automatically.
+
+- **General** sets the view, sidebar, inspector and mouse wheel animation. The app respects the system's reduced motion preference.
+- **Browsing** adjusts thumbnail size, grid details, row density and sort order.
+- **Scanning** sets depth, hidden files, previews and ZIP indexing for new catalogs. Refresh opens with the options saved for that catalog.
+
+Collapse individual sidebar sections to keep frequently used groups visible. **Reset defaults** restores preferences and keeps catalogs, annotations, collections and saved searches.
+
+Open **All Actions** with **Cmd/Ctrl + Shift + P** or the button beside Settings. Type a few words, navigate with the arrow keys, then press Enter. This also gives access to menu commands on platforms without a global menu bar.
 
 ## Browse and search
 
-Grid, List, Details, Columns and Gallery share the selection. Use the bottom controls to size grid thumbnails, click list headers to sort, or use the sort menu in any view. Sort by name, kind, extension, size, creation time, modification time, rating or relative path. Name sorting puts folders first and handles numbered names naturally.
+Grid, List, Details, Columns and Gallery share the selection. Scroll over Gallery to browse the filmstrip without changing the large preview. Use the bottom controls to size grid thumbnails, click list headers to sort, or use the sort menu in any view. Sort by name, kind, extension, size, creation time, modification time, rating or relative path. Name sorting puts folders first and handles numbered names naturally.
+
+Open **Filter** to combine a file type with ratings, modification date, size, source availability or flags. Each preset appears in the search field. Click an active filter to remove it. **Clear filters** removes presets while preserving other search text.
 
 The search field looks through paths, filenames, extracted information, tags and notes. A search inside a catalog or folder always includes descendants. Terms combine with AND. Quotation marks group words and a leading minus excludes a term. The bookmark in the search field saves the query text as a search across all catalogs.
 
@@ -30,23 +46,43 @@ The search field looks through paths, filenames, extracted information, tags and
 | `kind:image ext:jpg rating:>=4` | JPEGs rated at least four stars |
 | `catalog:Archive path:Projects size:>500MB` | Large files in matching catalogs and paths |
 | `after:2025-01-01 before:2026-01-01` | Items modified during 2025, using local dates |
+| `after:7d is:untagged` | Untagged items modified today or in the previous six calendar days |
 | `tag:"client work" is:offline` | Tagged items on unavailable sources |
 | `is:archived name:invoice` | Matching entries inside indexed archives |
 | `is:favorite note:print` | Favorites with matching notes |
 
 Sizes use decimal units. Other predicates include `is:online` and `is:duplicate`. **Possible Duplicates** finds matching names and nonzero sizes among regular files. It does not compare file contents or delete files. **Recent Files** uses the last 30 days of modification times. Results may include folders and virtual archive entries. The displayed byte total sums the listed files, so it can include a ZIP and its members.
 
+## Organize files across catalogs
+
+Shift-click to select a range or Cmd/Ctrl-click to toggle individual items. Use the selection inspector or right-click to rate, favorite, add or remove tags, copy paths or export the selection as CSV. Batch tag changes preserve notes. Undo and redo cover ratings, favorites, tags and notes. The app keeps up to 50 recent edits in memory, fewer for large batches. Reloading the catalog clears this history.
+
+Choose **New Collection** to group the selected items without duplicating files. Use **Manage Collections** to add or remove items later. A collection has fixed membership while a saved search finds current matches each time you open it. **Show in Catalog** takes you from a search or collection to the item's parent folder, even offline.
+
+## Keyboard shortcuts
+
 | Shortcut | Action |
 | --- | --- |
 | Cmd/Ctrl + O or F | Add catalogs or focus search |
+| Cmd/Ctrl + comma | Settings |
+| Cmd/Ctrl + Shift + P or Shift + F | All Actions or Filters |
+| Cmd/Ctrl + D | Save or remove the current search |
 | Cmd/Ctrl + 1 through 5 | Switch between the five views |
 | Arrow keys, Enter | Select and open or browse |
+| Shift + arrow keys, Cmd/Ctrl + A | Extend the selection or select all results |
 | Cmd/Ctrl + ↑ | Go to the enclosing folder |
 | Cmd/Ctrl + [ or ] | Back or forward |
 | Space, I | Toggle gallery or inspector |
+| Cmd/Ctrl + B or I | Toggle sidebar or inspector |
 | F, 0 through 5 | Toggle favorite or set rating, with 0 clearing the rating |
+| Cmd/Ctrl + T or G | Edit tags or manage collections |
+| Cmd/Ctrl + Shift + N | New collection with the selection |
+| Cmd/Ctrl + Z or Shift + Z | Undo or redo an annotation |
+| Cmd/Ctrl + L or Shift + R | Show in Catalog or reveal the original in the file manager |
+| Cmd/Ctrl + Shift + I | Catalog information |
 | Cmd/Ctrl + R or C | Refresh the current catalog or copy a path |
-| Escape | Dismiss a dialog, clear search or leave gallery |
+| Cmd/Ctrl + E or Shift + E | Export results or just the selection as CSV |
+| Escape | Dismiss a dialog, reduce a selection to one item, clear search or leave Gallery |
 
 ## Format coverage
 
@@ -73,6 +109,18 @@ The local data directory contains `catalog.sqlite3`, `preferences.sqlite3` and `
 | Linux | `$XDG_DATA_HOME/openNF` or `~/.local/share/openNF` |
 
 Set `OPENNF_DATA_DIR` to use a separate directory. The browser keeps the working index in memory, virtualizes rows, bounds the decoded preview cache and evaluates larger result sets on a background executor. Memory usage grows with the number of entries and the amount of extracted metadata.
+
+## Scrolling and performance
+
+Trackpad input keeps native pixel precision and momentum. Discrete wheel steps animate on GPUI frame callbacks by default. The app leaves thermal throttling enabled and disables GPUI's additional frame interval limits for inactive windows and low power mode. This can increase energy use during scrolling.
+
+Only visible thumbnails enter the decode queue. Two workers decode previews, and the renderer limits new image uploads per frame. During fast scrolling a placeholder may appear until a preview is ready. Catalog scans run at low priority. The previous snapshot stays browsable while the new one loads.
+
+On macOS run [the scrolling benchmark](scripts/scroll-bench.sh) with `./scripts/scroll-bench.sh` to measure all five views in a release build. The script generates 1,800 image entries and 1,200 tags in a temporary library, starts a 2,880-file scan in a separate process, and scrolls each view for 180 frames. It uses Python 3 and the SQLite command line tools and removes its fixtures on exit.
+
+The benchmark reports input through offscreen GPUI drawing, including layout, paint and texture admission. It counts frames over 6.94 ms (144 Hz) and 16.67 ms (60 Hz). The test executor drains background tasks between samples. Display presentation, compositing and actual refresh cadence require separate measurements on the target hardware.
+
+In one 0.2.0 release run on an Apple M1 Pro, the viewport measured 2,560 × 1,377 logical pixels at 2× scale. The background scan ran throughout all 900 samples. The slowest frame took 3.05 ms. The 95th percentile was 2.53 ms in Grid, 1.68 ms in List, 0.99 ms in Details, 0.88 ms in Columns and 0.64 ms in Gallery. These figures describe that workload on this machine.
 
 ## Build and test
 

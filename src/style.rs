@@ -27,6 +27,13 @@ impl AssetSource for Assets {
             _ => {
                 // All glyphs share the same grid, line weight and corner treatment.
                 let d = match path {
+                    "settings" => {
+                        "M9 4l1-2h4l1 2 2 1 2.4-.2 2 3.4L20 10v4l1.4 1.8-2 3.4L17 19l-2 1-1 2h-4l-1-2-2-1-2.4.2-2-3.4L4 14v-4L2.6 8.2l2-3.4L7 5zM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0"
+                    }
+                    "collection" => "M3 8h18v11q0 2-2 2H5q-2 0-2-2zM5 5h14M8 2h8M9 12h6",
+                    "actions" => {
+                        "M8 8V5a3 3 0 1 0-3 3h14a3 3 0 1 0-3-3v14a3 3 0 1 0 3-3H5a3 3 0 1 0 3 3z"
+                    }
                     "library" => "M3 4h4v16H3zM10 4h3v16h-3zM16 5l3-1 3 15-3 1z",
                     "clock" => "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 6v6l4 2",
                     "heart" | "loved" => "M12 20 4 12C-2 5 7 0 12 7 17 0 26 5 20 12Z",

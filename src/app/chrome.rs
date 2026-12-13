@@ -39,15 +39,7 @@ fn resize_areas() -> impl Iterator<Item = Div> {
     })
 }
 
-fn section(title: &'static str) -> Div {
-    row()
-        .px(px(10.))
-        .h(px(32.))
-        .flex_none()
-        .child(bold(title, 11., FAINT))
-        .justify_between()
-}
-fn nav(
+pub(super) fn nav(
     id: impl Into<ElementId>,
     icon: &'static str,
     title: String,
@@ -75,6 +67,12 @@ impl Workspace {
             Scope::Favorites => "Favorites".into(),
             Scope::Recent => "Recent Files".into(),
             Scope::Copies => "Possible Duplicates".into(),
+            Scope::Collection(id) => self
+                .index
+                .collections
+                .iter()
+                .find(|c| c.id == *id)
+                .map_or_else(|| "Collection".into(), |c| c.name.clone()),
             Scope::Tag(t) => t.clone(),
             Scope::Kind(k) => kind_style(*k).1.to_owned(),
             Scope::Folder(id, path) => path
@@ -197,181 +195,18 @@ impl Workspace {
                             .on_click(|_, w, _| w.zoom_window()),
                     )
                     .child(
-                        icon_btn("close", "close", "Close window", false)
-                            .on_click(|_, w, _| w.remove_window()),
+                        icon_btn("close", "close", "Close window", false).on_click(cx.listener(
+                            |s, _, w, cx| {
+                                if s.ready_to_close(cx) {
+                                    w.remove_window()
+                                }
+                            },
+                        )),
                     )
             })
     }
-    fn sidebar(&self, cx: &Cx) -> Div {
-        let data = &self.index;
-        let mut side = col()
-            .id("sidebar-content")
-            .overflow_y_scroll()
-            .min_h_0()
-            .flex_1()
-            .px(px(9.))
-            .py(px(8.))
-            .gap(px(1.))
-            .child(section("LIBRARY"));
-        for (key, title, scope, count, tip) in [
-            (
-                "library",
-                "All Items",
-                Scope::All,
-                data.items.len(),
-                "Everything in your catalogs",
-            ),
-            (
-                "clock",
-                "Recent Files",
-                Scope::Recent,
-                data.recent,
-                "Modified in the last 30 days",
-            ),
-            (
-                "heart",
-                "Favorites",
-                Scope::Favorites,
-                data.favorites,
-                "Items marked as favorites",
-            ),
-            (
-                "copy",
-                "Possible Duplicates",
-                Scope::Copies,
-                data.copies.len(),
-                "Matches by name and size, without comparing file contents",
-            ),
-        ] {
-            let active = self.loc.scope == scope;
-            side = side.child(
-                nav(key, key, title.into(), SOFT, active)
-                    .child(
-                        label(count.to_string(), 11.5, if active { ACCENT } else { FAINT })
-                            .flex_none(),
-                    )
-                    .tooltip(move |_, cx| cx.new(|_| Tip(tip.to_string())).into())
-                    .on_click(click(Cmd::Scope(scope), cx)),
-            );
-        }
-        side = side.child(
-            section("CATALOGS").mt(px(15.)).pr(px(1.)).child(
-                icon_btn("new", "plus", "Add catalog", false)
-                    .size(px(24.))
-                    .on_click(click(Cmd::New, cx)),
-            ),
-        );
-        if data.sources.is_empty() {
-            side = side.child(
-                nav(
-                    "add-source",
-                    "drive",
-                    "Add a folder or drive".into(),
-                    FAINT,
-                    false,
-                )
-                .on_click(click(Cmd::New, cx)),
-            );
-        }
-        for c in &data.sources {
-            let selected = self.source().is_some_and(|s| s.id == c.id);
-            let online = data.online.contains(&c.id);
-            let tip = format!(
-                "{}  ·  {}",
-                c.root.display(),
-                if online { "Online" } else { "Offline" }
-            );
-            side = side.child(
-                nav(
-                    ("source", c.id as usize),
-                    "drive",
-                    c.name.clone(),
-                    SOFT,
-                    selected,
-                )
-                .child(dot(if online { GOOD } else { FAINT }))
-                .child(label(c.count.to_string(), 11.5, FAINT).flex_none())
-                .tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())
-                .on_click(click(Cmd::Scope(Scope::Folder(c.id, PathBuf::new())), cx)),
-            );
-        }
-        if !self.prefs.saved.is_empty() {
-            side = side.child(section("SAVED SEARCHES").mt(px(15.)));
-            for (i, q) in self.prefs.saved.iter().enumerate() {
-                side = side.child(
-                    nav(
-                        ("saved", i),
-                        "bookmark",
-                        q.clone(),
-                        SOFT,
-                        self.loc.scope == Scope::All && self.loc.search == *q,
-                    )
-                    .on_click(click(Cmd::Search(q.clone()), cx)),
-                );
-            }
-        }
-        side = side.child(section("FILE TYPES").mt(px(15.)));
-        for kind in [
-            Kind::Image,
-            Kind::Video,
-            Kind::Audio,
-            Kind::Document,
-            Kind::Design,
-            Kind::Archive,
-            Kind::Code,
-            Kind::Folder,
-            Kind::Other,
-        ] {
-            let count = data.counts.get(&kind).copied().unwrap_or(0);
-            let (key, title, color) = kind_style(kind);
-            side = side.child(
-                nav(
-                    key,
-                    key,
-                    title.into(),
-                    color,
-                    self.loc.scope == Scope::Kind(kind),
-                )
-                .child(label(count.to_string(), 11.5, FAINT).flex_none())
-                .on_click(click(Cmd::Scope(Scope::Kind(kind)), cx)),
-            );
-        }
-        if !data.tags.is_empty() {
-            side = side.child(section("TAGS").mt(px(15.)));
-            for (idx, (tag, n)) in data.tags.iter().enumerate() {
-                let scope = Scope::Tag(tag.clone());
-                side = side.child(
-                    nav(
-                        ("t", idx),
-                        "tag",
-                        tag.clone(),
-                        SOFT,
-                        self.loc.scope == scope,
-                    )
-                    .child(label(n.to_string(), 11.5, FAINT))
-                    .on_click(click(Cmd::Scope(scope), cx)),
-                );
-            }
-        }
-        col()
-            .flex_none()
-            .w(px(LEFT))
-            .h_full()
-            .bg(rgb(PANEL))
-            .border_r_1()
-            .border_color(rgb(0x101115))
-            .child(side)
-            .child(line())
-            .child(
-                row().px(px(10.)).h(px(45.)).flex_none().child(
-                    nav("help", "help", "Shortcuts & search".into(), FAINT, false)
-                        .w_full()
-                        .on_click(click(Cmd::Show(Dialog::Help), cx)),
-                ),
-            )
-    }
-
     fn browser_top(&self, width: f32, cx: &Cx) -> Div {
+        let n_filters = self.filter_count();
         let mut title = row().flex_1().min_w_0().gap(px(7.));
         if let Scope::Folder(id, path) = &self.loc.scope
             && !path.as_os_str().is_empty()
@@ -401,11 +236,15 @@ impl Workspace {
                 .id("scope-title")
                 .tooltip(move |_, cx| cx.new(|_| Tip(current_title.clone())).into()),
         );
-        if self.source().is_some() {
-            title = title.child(
+        if let Some(source) = self.source() {
+            let online = self.index.online.contains(&source.id);
+            title = title.child(if online {
                 icon_btn("refresh", "refresh", "Refresh catalog", false)
-                    .on_click(click(Cmd::Refresh, cx)),
-            );
+                    .on_click(click(Cmd::Refresh, cx))
+            } else {
+                icon_btn("relink", "drive", "Offline · Reconnect catalog", false)
+                    .on_click(click(Cmd::RelinkCatalog, cx))
+            });
         }
         let mut modes = row()
             .flex_none()
@@ -431,7 +270,7 @@ impl Workspace {
                     .on_click(click(Cmd::Mode(m), cx)),
             );
         }
-        let sort = if width > 575. {
+        let sort = if width > 645. {
             row()
                 .id("sort")
                 .h(px(28.))
@@ -461,13 +300,27 @@ impl Workspace {
             .child(rule())
             .child(sort.on_click(click(Cmd::Show(Dialog::Sort), cx)))
             .child(
-                icon_btn(
-                    "filters",
-                    "filter",
-                    "Filter results",
-                    !self.loc.search.is_empty() || self.loc.recursive,
-                )
-                .on_click(click(Cmd::Show(Dialog::Filter), cx)),
+                row()
+                    .id("filters")
+                    .debug_selector(|| "filters".into())
+                    .cursor_pointer()
+                    .flex_none()
+                    .px(px(7.))
+                    .h(px(28.))
+                    .gap(px(5.))
+                    .rounded(px(5.))
+                    .when(n_filters > 0, |e| e.bg(rgb(ACTIVE)))
+                    .hover(|e| e.bg(rgb(LINE)))
+                    .child(glyph(
+                        "filter",
+                        15.,
+                        if n_filters > 0 { ACCENT } else { SOFT },
+                    ))
+                    .when(width >= 645., |e| e.child(label("Filter", 12., SOFT)))
+                    .when(n_filters > 0, |e| {
+                        e.child(bold(n_filters.to_string(), 12., ACCENT))
+                    })
+                    .on_click(click(Cmd::Show(Dialog::Filter), cx)),
             )
             .child(
                 icon_btn("more", "more", "Catalog options and export", false)
@@ -505,7 +358,7 @@ impl Workspace {
                 )),
         );
         if let Some(p) = &self.progress {
-            let (n, path) = p.status.lock().unwrap().clone();
+            let (n, path) = p.status.clone();
             let cancelling = p.cancel.load(Ordering::Relaxed);
             return bar
                 .child(
@@ -527,6 +380,27 @@ impl Workspace {
                 );
         }
         let count = self.results.len();
+        if self.history.busy || self.loading || self.query.is_some() {
+            bar = bar.child(label(
+                if self.history.busy {
+                    "Saving changes…"
+                } else if self.query.is_some() {
+                    "Searching…"
+                } else {
+                    "Loading…"
+                },
+                11.5,
+                ACCENT,
+            ));
+        } else if self.selection_count() > 1 {
+            bar = bar
+                .child(bold(
+                    format!("{} selected", self.selection_count()),
+                    11.5,
+                    ACCENT,
+                ))
+                .child(rule());
+        }
         bar = bar
             .child(label(
                 format!("{count} item{}", if count == 1 { "" } else { "s" }),
@@ -650,6 +524,11 @@ impl Workspace {
                     "No favorites yet",
                     "Select an item and press F to mark it as a favorite.",
                 ),
+                Scope::Collection(_) => (
+                    "collection",
+                    "This collection is empty",
+                    "Select items in any catalog, then choose Add to collection.",
+                ),
                 Scope::Copies => (
                     "copy",
                     "No possible duplicates",
@@ -680,6 +559,9 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        self.motion.set_enabled(
+            self.smooth_scroll && matches!(self.dialog, None | Some(Dialog::Organize)),
+        );
         self.cache.update(cx, |cache, _| cache.begin_frame());
         let width = f32::from(w.viewport_size().width);
         let right = self.inspector && self.current().is_some();
@@ -690,12 +572,14 @@ impl Render for Workspace {
         } else {
             self.content(workspace, cx)
         };
+        let filters = self.filter_strip(workspace, cx);
         let main = col()
             .flex_1()
             .min_w_0()
             .h_full()
             .bg(rgb(BASE))
             .child(self.browser_top(workspace, cx))
+            .children(filters)
             .child(content);
         let body = row()
             .flex_1()
@@ -706,17 +590,27 @@ impl Render for Workspace {
             .child(main)
             .when(right, |v| v.child(self.inspector(cx)));
         col()
-            .image_cache(self.cache.clone())
             .id("root")
             .relative()
             .size_full()
             .overflow_hidden()
             .track_focus(&self.focus)
+            .map(|e| self.menu_actions(e, cx))
             .bg(rgb(BASE))
             .text_color(rgb(TEXT))
             .text_size(px(13.))
             .line_height(relative(1.32))
-            .on_action(|_: &crate::CloseWindow, w, _| w.remove_window())
+            .on_action(cx.listener(|s, _: &crate::CloseWindow, w, cx| {
+                if s.ready_to_close(cx) {
+                    w.remove_window();
+                }
+            }))
+            .on_action(cx.listener(|s, _: &crate::Quit, _, cx| {
+                cx.stop_propagation();
+                if s.ready_to_close(cx) {
+                    cx.quit();
+                }
+            }))
             .on_action(cx.listener(|s, _: &crate::Find, w, cx| {
                 if s.dialog.is_none() {
                     s.search.focus_handle(cx).focus(w, cx)
@@ -727,6 +621,7 @@ impl Render for Workspace {
                     s.command(Cmd::New, w, cx)
                 }
             }))
+            .capture_key_down(cx.listener(|s, _, _, _| s.motion.cancel()))
             .on_key_down(cx.listener(Self::key))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
                 if let Some(drag) = &s.drag {
@@ -753,34 +648,41 @@ impl Render for Workspace {
                     && matches!(w.window_decorations(), Decorations::Client { .. }),
                 |e| e.children(resize_areas()),
             )
-            .when_some(self.notice.clone(), |v, msg| {
-                v.child(
-                    row()
-                        .absolute()
-                        .bottom(px(45.))
-                        .right(px(16.))
-                        .max_w(px(570.))
-                        .bg(rgb(0x343844))
-                        .border_1()
-                        .border_color(rgb(0x464a57))
-                        .rounded(px(7.))
-                        .shadow_lg()
-                        .px(px(12.))
-                        .py(px(6.))
-                        .gap(px(10.))
-                        .child(div().max_w(px(485.)).child(msg))
-                        .child(
-                            icon_btn("hide", "close", "Dismiss", false).on_click(cx.listener(
-                                |s, _, _, cx| {
+            .when_some(self.dialog.clone(), |v, d| {
+                let pinned = right || (matches!(d, Dialog::Filter) && self.inspector);
+                v.child(self.overlay(d, if pinned { RIGHT } else { 0. }, cx))
+            })
+            .when_some(
+                self.notice.clone().filter(|_| {
+                    matches!(
+                        self.dialog,
+                        None | Some(Dialog::RenameSource(_) | Dialog::NameCollection(..))
+                    )
+                }),
+                |v, msg| {
+                    v.child(
+                        row()
+                            .absolute()
+                            .bottom(px(45.))
+                            .right(px(16.))
+                            .max_w(px(570.))
+                            .bg(rgb(0x343844))
+                            .border_1()
+                            .border_color(rgb(0x464a57))
+                            .rounded(px(7.))
+                            .shadow_lg()
+                            .px(px(12.))
+                            .py(px(6.))
+                            .gap(px(10.))
+                            .child(div().max_w(px(485.)).child(msg))
+                            .child(icon_btn("hide", "close", "Dismiss", false).on_click(
+                                cx.listener(|s, _, _, cx| {
                                     s.notice = None;
                                     cx.notify();
-                                },
+                                }),
                             )),
-                        ),
-                )
-            })
-            .when_some(self.dialog.clone(), |v, d| {
-                v.child(self.overlay(d, if right { RIGHT } else { 0. }, cx))
-            })
+                    )
+                },
+            )
     }
 }

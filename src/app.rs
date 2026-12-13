@@ -5,7 +5,7 @@ use crate::{
 use gpui::{prelude::*, *};
 use opennf::{
     browser::{Index, Location, Scope, Sort, byte_size, date, ext, name, tags},
-    engine::{Catalog, Item, Library, ScanOptions},
+    engine::{Catalog, CollectionEdit, Item, Library, ScanOptions},
     media::Kind,
 };
 use rusqlite::Connection;
@@ -13,18 +13,29 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 mod cache;
 mod chrome;
+mod collections;
 mod dialogs;
+mod edits;
+mod filters;
 mod jobs;
+mod menus;
+mod motion;
+mod navigation;
 mod scrollbar;
+mod selection;
+mod settings;
+mod sidebar;
+mod sources;
 #[cfg(all(test, feature = "visual-test"))]
 mod tests;
+mod tile;
 mod views;
 #[cfg(all(feature = "visual-test", target_os = "macos"))]
 mod visual;
@@ -118,7 +129,19 @@ enum Dialog {
     Filter,
     More,
     Help,
+    Actions,
+    About,
+    CatalogDetails,
+    RenameSource(i64),
+    Relink(Arc<opennf::engine::Relink>),
+    Context(Point<Pixels>),
+    Navigation(Point<Pixels>),
+    Settings(settings::Section),
     Annotate(i64),
+    BatchTags(bool),
+    Organize,
+    NameCollection(Option<i64>, bool),
+    DeleteCollection(i64),
     Remove(i64),
     Configure(Vec<PathBuf>, ScanOptions),
 }
@@ -131,16 +154,34 @@ enum Cmd {
     Forward,
     Up,
     Scope(Scope),
-    Recursive,
+    SelectAll,
+    ClearSelection,
+    Locate,
+    Settings,
+    UndoAnnotation,
+    RedoAnnotation,
+    ExportSelection,
+    BatchTags(bool),
+    NewCollection,
+    EmptyCollection,
+    Organize,
+    NameCollection(i64),
+    SaveCollection,
+    DeleteCollection,
+    Membership(i64, bool),
     Mode(Mode),
     Sidebar,
     Inspector,
     Zoom(i32),
     Sort(Sort),
     Reverse,
-    Filter(&'static str),
     Search(String),
     Bookmark,
+    SaveCatalogName,
+    ApplyRelink,
+    RenameCatalog,
+    RelinkCatalog,
+    CatalogInfo,
     Refresh,
     Scan,
     Cancel,
@@ -158,32 +199,49 @@ enum Cmd {
 }
 struct Progress {
     cancel: Arc<AtomicBool>,
-    status: Arc<Mutex<(usize, String)>>,
+    status: (usize, String),
 }
 
 pub struct Workspace {
     lib: Library,
     prefs: Settings,
+    defaults: ScanOptions,
+    compact: bool,
+    grid_info: bool,
+    history: edits::History,
+    deferred_reload: Option<Option<i64>>,
+    selection: Option<selection::Selection>,
+    selection_revision: u64,
+    edit_revision: u64,
+    collection_name: Entity<TextField>,
     index: Arc<Index>,
     cache: Entity<cache::Previews>,
-    query: Option<Task<()>>,
+    query: Option<jobs::Query>,
     checking: bool,
     pending_child: Option<i64>,
     loc: Location,
-    past: Vec<Location>,
-    next: Vec<Location>,
+    past: Vec<navigation::Visit>,
+    next: Vec<navigation::Visit>,
+    pending_offset: Option<Point<Pixels>>,
     sort: Sort,
     desc: bool,
     mode: Mode,
     return_mode: Mode,
     zoom: i32,
     sidebar: bool,
+    collapsed: u8,
     inspector: bool,
-    results: Vec<usize>,
+    results: Arc<Vec<usize>>,
     selected: usize,
     bytes: u64,
     columns: usize,
+    motion: motion::Motion,
+    smooth_scroll: bool,
+    child_column: Option<views::ChildColumn>,
+    side_scroll: UniformListScrollHandle,
     scroll: UniformListScrollHandle,
+    filmstrip: ScrollHandle,
+    reveal_thumbnail: bool,
     drag: Option<scrollbar::Drag>,
     focus: FocusHandle,
     search: Entity<TextField>,
@@ -192,6 +250,7 @@ pub struct Workspace {
     dialog: Option<Dialog>,
     notice: Option<String>,
     notice_serial: usize,
+    quit_after_save: bool,
     loading: bool,
     progress: Option<Progress>,
 }
@@ -201,6 +260,25 @@ impl Workspace {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let search = cx.new(|cx| TextField::new("Search files, tags, metadata…", cx));
+        let collection_name = cx.new(|cx| TextField::new("Collection name", cx));
+        cx.subscribe_in(
+            &collection_name,
+            window,
+            |s: &mut Self, _, event, w, cx| match event {
+                Edit::Submit => s.command(
+                    if matches!(s.dialog, Some(Dialog::RenameSource(_))) {
+                        Cmd::SaveCatalogName
+                    } else {
+                        Cmd::SaveCollection
+                    },
+                    w,
+                    cx,
+                ),
+                Edit::Cancel => s.command(Cmd::Dismiss, w, cx),
+                _ => {}
+            },
+        )
+        .detach();
         let tag = cx.new(|cx| TextField::new("Separate tags with commas", cx));
         let note = cx.new(|cx| TextField::new("Add a note", cx));
         cx.subscribe_in(
@@ -244,7 +322,19 @@ impl Workspace {
         let inspector = prefs.get("inspector") != "false";
         let mut app = Self {
             lib,
+            collapsed: prefs.get("sections").parse().unwrap_or(0),
+            sidebar: prefs.get("sidebar") != "false",
+            smooth_scroll: prefs.get("smooth_scroll") != "false",
+            compact: prefs.get("compact") == "true",
+            grid_info: prefs.get("grid_info") != "false",
+            defaults: settings::defaults(&prefs),
             prefs,
+            history: Default::default(),
+            selection: None,
+            selection_revision: 0,
+            edit_revision: 0,
+            deferred_reload: None,
+            collection_name,
             index: Arc::default(),
             cache: cache::Previews::new(cx),
             query: None,
@@ -252,19 +342,24 @@ impl Workspace {
             pending_child: None,
             loc: Location::default(),
             past: vec![],
+            pending_offset: None,
             next: vec![],
             mode,
             sort,
             desc,
             return_mode: Mode::Grid,
             zoom,
-            sidebar: true,
             inspector,
-            results: vec![],
+            results: Arc::default(),
             selected: 0,
             bytes: 0,
             columns: 1,
+            motion: motion::Motion::default(),
+            child_column: None,
+            side_scroll: UniformListScrollHandle::new(),
             scroll: UniformListScrollHandle::new(),
+            filmstrip: ScrollHandle::new(),
+            reveal_thumbnail: false,
             drag: None,
             focus,
             search,
@@ -273,14 +368,38 @@ impl Workspace {
             dialog: None,
             notice: None,
             notice_serial: 0,
+            quit_after_save: false,
             loading: true,
             progress: None,
         };
+        let workspace = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            workspace
+                .update(cx, |s, cx| s.ready_to_close(cx))
+                .unwrap_or(true)
+        });
         app.reload(None, cx);
         app.watch_sources(cx);
         app
     }
 
+    // Window close and Quit share this check. An ordered series of edits must
+    // finish before the GPUI executor is released with the last window.
+    fn ready_to_close(&mut self, cx: &mut Cx) -> bool {
+        if let Some(scan) = &self.progress {
+            scan.cancel.store(true, Ordering::Relaxed);
+        }
+        self.quit_after_save = self.history.busy || self.progress.is_some();
+        if self.quit_after_save {
+            self.flash("Finishing catalog changes…", cx);
+        }
+        !self.quit_after_save
+    }
+    fn finish_close(&self, cx: &mut Cx) {
+        if self.quit_after_save && !self.history.busy && self.progress.is_none() {
+            cx.quit();
+        }
+    }
     fn current(&self) -> Option<&Item> {
         self.results
             .get(self.selected)
@@ -298,49 +417,39 @@ impl Workspace {
         Some(self.index.source(item.catalog_id)?.root.join(&item.path))
     }
     fn step(&mut self, pos: usize) {
+        self.selection = None;
+        self.selection_revision += 1;
         self.selected = pos.min(self.results.len().saturating_sub(1));
+        self.ensure_visible();
+    }
+    fn ensure_visible(&mut self) {
+        self.motion.cancel();
+        if self.mode == Mode::Gallery {
+            self.reveal_thumbnail = true;
+            return;
+        }
         self.scroll
             .scroll_to_item(self.selected / self.columns, ScrollStrategy::Nearest);
     }
-    fn rebuild(&mut self, keep: Option<i64>, cx: &mut Cx) {
-        // Dropping the prior task prevents stale matches appearing after another keystroke.
-        self.query = None;
-        let keep = self.pending_child.take().or(keep);
-        let loc = self.loc.clone();
-        let (sort, desc) = (self.sort, self.desc);
-        let index = self.index.clone();
-        let filter = move || {
-            let results = index.results(&loc, sort, desc);
-            let bytes = results
-                .iter()
-                .map(|&i| &index.items[i])
-                .filter(|i| i.kind != Kind::Folder)
-                .fold(0_u64, |s, i| s.saturating_add(i.size));
-            let pos = keep
-                .and_then(|id| results.iter().position(|&i| index.items[i].id == id))
-                .unwrap_or_default();
-            (results, bytes, pos)
-        };
-        if self.index.items.len() < 10_000 {
-            let (results, bytes, pos) = filter();
-            self.results = results;
-            self.bytes = bytes;
-            self.step(pos);
-            return;
+    fn selection_dialog_open(&self) -> bool {
+        matches!(
+            self.dialog,
+            Some(
+                Dialog::Annotate(_)
+                    | Dialog::BatchTags(_)
+                    | Dialog::Organize
+                    | Dialog::NameCollection(..)
+                    | Dialog::RenameSource(_)
+            )
+        )
+    }
+    fn reset_selection(&mut self) {
+        if matches!(self.dialog, Some(Dialog::Context(_) | Dialog::Organize)) {
+            self.dialog = None;
         }
-        self.results.clear();
-        self.bytes = 0;
-        let job = cx.background_spawn(async move { filter() });
-        self.query = Some(cx.spawn(async move |this, cx| {
-            let (results, bytes, pos) = job.await;
-            let _ = this.update(cx, |s, cx| {
-                s.results = results;
-                s.bytes = bytes;
-                s.step(pos);
-                s.query = None;
-                cx.notify();
-            });
-        }));
+        self.selection = None;
+        self.selection_revision += 1;
+        self.child_column = None;
     }
     fn apply(&mut self, location: Location, cx: &mut Context<Self>) {
         self.search
@@ -352,7 +461,7 @@ impl Workspace {
         if self.loc == loc {
             return;
         }
-        self.past.push(self.loc.clone());
+        self.past.push(self.visit());
         self.next.clear();
         self.apply(loc, cx);
     }
@@ -363,7 +472,7 @@ impl Workspace {
         self.mode = mode;
         self.prefs.set("mode", mode.icon());
         self.columns = 1;
-        self.step(self.selected);
+        self.ensure_visible();
     }
 
     fn flash(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
@@ -383,37 +492,6 @@ impl Workspace {
         cx.notify();
     }
 
-    fn annotate(&mut self, cmd: Cmd, cx: &mut Context<Self>) {
-        let Some(&idx) = self.results.get(self.selected) else {
-            return;
-        };
-        let mut item = self.index.items[idx].clone();
-        match cmd {
-            Cmd::Favorite => item.favorite = !item.favorite,
-            Cmd::Rate(n) => item.rating = n,
-            Cmd::Save => {
-                let mut unique = HashSet::new();
-                item.tags = tags(self.tag.read(cx).text())
-                    .filter(|t| unique.insert(*t))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                item.note = self.note.read(cx).text().trim().to_owned();
-            }
-            _ => return,
-        }
-        if let Err(e) =
-            self.lib
-                .annotate(item.id, item.rating, item.favorite, &item.tags, &item.note)
-        {
-            self.flash(format!("Could not save changes. {e}"), cx);
-            return;
-        }
-        let id = item.id;
-        let index = Arc::make_mut(&mut self.index);
-        index.items[idx] = item;
-        index.recount();
-        self.rebuild(Some(id), cx);
-    }
     fn open(&mut self, reveal: bool, cx: &mut Context<Self>) {
         let (Some(item), Some(path)) = (self.current(), self.current_path()) else {
             return;
@@ -449,10 +527,69 @@ impl Workspace {
         }
     }
     fn command(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
+        if (self.loading
+            && matches!(
+                cmd,
+                Cmd::Save
+                    | Cmd::SaveCatalogName
+                    | Cmd::SaveCollection
+                    | Cmd::Membership(..)
+                    | Cmd::DeleteCollection
+                    | Cmd::Organize
+                    | Cmd::NewCollection
+                    | Cmd::Edit
+            ))
+            || (self.history.busy && matches!(cmd, Cmd::Edit))
+        {
+            self.flash("Finishing the previous update. Try again in a moment.", cx);
+            return;
+        }
+        if self.query.is_some()
+            && matches!(
+                cmd,
+                Cmd::Favorite
+                    | Cmd::Rate(_)
+                    | Cmd::Save
+                    | Cmd::Edit
+                    | Cmd::Open
+                    | Cmd::Organize
+                    | Cmd::NewCollection
+                    | Cmd::Membership(..)
+                    | Cmd::Export
+                    | Cmd::ExportSelection
+                    | Cmd::Copy
+                    | Cmd::SelectAll
+                    | Cmd::Locate
+                    | Cmd::Reveal
+            )
+        {
+            self.flash("Waiting for search results…", cx);
+            return;
+        }
+        if matches!(self.dialog, Some(Dialog::Organize))
+            && self.selection_revision != self.edit_revision
+            && !matches!(cmd, Cmd::Dismiss)
+        {
+            self.dialog = None;
+            self.flash("The selection changed. Choose the items again.", cx);
+            return;
+        }
+        self.motion.cancel();
         let old = self.dialog.take();
         self.focus.focus(window, cx);
         match cmd {
             Cmd::Dismiss => {}
+            Cmd::Settings => self.dialog = Some(Dialog::Settings(Default::default())),
+            Cmd::SelectAll => self.select_all(),
+            Cmd::ClearSelection => self.step(self.selected),
+            Cmd::Locate => self.locate(cx),
+            Cmd::EmptyCollection
+            | Cmd::NewCollection
+            | Cmd::NameCollection(_)
+            | Cmd::SaveCollection
+            | Cmd::Organize
+            | Cmd::Membership(..)
+            | Cmd::DeleteCollection => self.collection_command(cmd, old, window, cx),
             Cmd::Show(d) => self.dialog = Some(d),
             Cmd::Scope(scope) => self.go(
                 Location {
@@ -477,22 +614,21 @@ impl Workspace {
             }
             Cmd::Back => {
                 if let Some(loc) = self.past.pop() {
-                    self.next.push(self.loc.clone());
-                    self.apply(loc, cx);
+                    self.next.push(self.visit());
+                    self.restore_visit(loc, cx);
                 }
             }
             Cmd::Forward => {
                 if let Some(loc) = self.next.pop() {
-                    self.past.push(self.loc.clone());
-                    self.apply(loc, cx);
+                    self.past.push(self.visit());
+                    self.restore_visit(loc, cx);
                 }
             }
-            Cmd::Recursive => {
-                self.loc.recursive = !self.loc.recursive;
-                self.rebuild(None, cx);
-            }
             Cmd::Mode(m) => self.set_mode(m),
-            Cmd::Sidebar => self.sidebar = !self.sidebar,
+            Cmd::Sidebar => {
+                self.sidebar = !self.sidebar;
+                self.prefs.set("sidebar", &self.sidebar.to_string());
+            }
             Cmd::Inspector => {
                 self.inspector = !self.inspector;
                 self.prefs.set("inspector", &self.inspector.to_string());
@@ -525,31 +661,6 @@ impl Workspace {
                 },
                 cx,
             ),
-            Cmd::Filter(term) => {
-                let remove = self.loc.search.split_whitespace().any(|t| t == term);
-                let mut parts: Vec<_> = self
-                    .loc
-                    .search
-                    .split_whitespace()
-                    .filter(|&t| {
-                        t != term
-                            && !matches!(
-                                (term, t),
-                                ("is:online", "is:offline") | ("is:offline", "is:online")
-                            )
-                    })
-                    .collect();
-                if !remove {
-                    parts.push(term);
-                }
-                self.apply(
-                    Location {
-                        search: parts.join(" "),
-                        ..self.loc.clone()
-                    },
-                    cx,
-                );
-            }
             Cmd::Clear => self.apply(
                 Location {
                     scope: self.loc.scope.clone(),
@@ -570,6 +681,11 @@ impl Workspace {
                 }
             }
             Cmd::New => self.choose(cx),
+            Cmd::CatalogInfo
+            | Cmd::RenameCatalog
+            | Cmd::RelinkCatalog
+            | Cmd::ApplyRelink
+            | Cmd::SaveCatalogName => self.catalog_command(cmd, old, window, cx),
             Cmd::Refresh => {
                 if let Some(s) = self.source() {
                     self.dialog = Some(Dialog::Configure(vec![s.root.clone()], s.options));
@@ -593,7 +709,12 @@ impl Workspace {
             Cmd::Open => self.open(false, cx),
             Cmd::Reveal => self.open(true, cx),
             Cmd::Edit => {
-                if let Some(item) = self.current() {
+                self.edit_revision = self.selection_revision;
+                if self.selection_count() > 1 {
+                    self.tag.update(cx, |f, cx| f.set_text(String::new(), cx));
+                    self.dialog = Some(Dialog::BatchTags(false));
+                    self.tag.focus_handle(cx).focus(window, cx);
+                } else if let Some(item) = self.current() {
                     self.tag
                         .update(cx, |f, cx| f.set_text(item.tags.clone(), cx));
                     self.note
@@ -602,20 +723,36 @@ impl Workspace {
                     self.tag.focus_handle(cx).focus(window, cx);
                 }
             }
-            Cmd::Save if !matches!(old,Some(Dialog::Annotate(id)) if self.current().map(|i|i.id)==Some(id)) =>
-            {
-                self.flash("The selection changed. Reopen the item to edit it.", cx);
-            }
-            Cmd::Favorite | Cmd::Rate(_) | Cmd::Save => self.annotate(cmd, cx),
-            Cmd::Copy => {
-                if let Some(path) = self.current_path() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(
-                        path.to_string_lossy().into_owned(),
-                    ));
-                    self.flash("Path copied", cx);
+            Cmd::Save => match old {
+                Some(Dialog::BatchTags(remove))
+                    if self.selection_revision == self.edit_revision =>
+                {
+                    self.annotate(Cmd::BatchTags(remove), cx)
                 }
+                Some(Dialog::Annotate(id))
+                    if self.selection_revision == self.edit_revision
+                        && self.current().is_some_and(|i| i.id == id) =>
+                {
+                    self.annotate(Cmd::Save, cx)
+                }
+                _ => self.flash("The selection changed. Reopen the item to edit it.", cx),
+            },
+            Cmd::Favorite | Cmd::Rate(_) | Cmd::UndoAnnotation | Cmd::RedoAnnotation => {
+                self.annotate(cmd, cx)
             }
+            Cmd::BatchTags(remove) => {
+                self.dialog = Some(Dialog::BatchTags(remove));
+                self.tag.focus_handle(cx).focus(window, cx);
+            }
+            Cmd::Copy => self.copy_paths(cx),
+            Cmd::ExportSelection => self.export_selection(cx),
             Cmd::Export => self.export(cx),
+        }
+        if !self.history.busy
+            && !self.selection_dialog_open()
+            && let Some(target) = self.deferred_reload.take()
+        {
+            self.reload(target, cx);
         }
         cx.notify();
     }
@@ -628,6 +765,10 @@ impl Workspace {
                 "escape" => self.command(Cmd::Dismiss, w, cx),
                 "enter" if matches!(self.dialog, Some(Dialog::Configure(..))) => {
                     self.command(Cmd::Scan, w, cx)
+                }
+                "tab" if matches!(self.dialog, Some(Dialog::Settings(_))) => {
+                    self.settings_tab(k.modifiers.shift, w, cx);
+                    cx.stop_propagation();
                 }
                 "tab" if matches!(self.dialog, Some(Dialog::Annotate(_))) => {
                     let tag = self.tag.focus_handle(cx);
@@ -645,56 +786,61 @@ impl Workspace {
         if !self.focus.is_focused(w) {
             return;
         }
-        let action = if k.modifiers.platform || k.modifiers.control {
-            match key {
-                "1" | "2" | "3" | "4" | "5" => {
-                    Cmd::Mode(Mode::ALL[key.parse::<usize>().unwrap() - 1])
-                }
-                "r" => Cmd::Refresh,
-                "c" => Cmd::Copy,
-                "i" => Cmd::Inspector,
-                "[" => Cmd::Back,
-                "]" => Cmd::Forward,
-                "up" => Cmd::Up,
-                "down" => Cmd::Open,
-                _ => return,
+        if k.modifiers.platform || k.modifiers.control || k.modifiers.alt {
+            return;
+        }
+        let action = match key {
+            "escape" if self.selection_count() > 1 => Cmd::ClearSelection,
+            "escape" if !self.loc.search.is_empty() => Cmd::Clear,
+            "escape" if self.mode == Mode::Gallery => Cmd::Mode(self.return_mode),
+            "space" => Cmd::Mode(if self.mode == Mode::Gallery {
+                self.return_mode
+            } else {
+                Mode::Gallery
+            }),
+            "enter" => Cmd::Open,
+            "f" => Cmd::Favorite,
+            "i" => Cmd::Inspector,
+            "backspace" => Cmd::Back,
+            "left" if self.mode == Mode::Columns => Cmd::Up,
+            "right"
+                if self.mode == Mode::Columns
+                    && self.current().is_some_and(|i| self.index.container(i)) =>
+            {
+                Cmd::Open
             }
-        } else {
-            match key {
-                "escape" if !self.loc.search.is_empty() => Cmd::Clear,
-                "escape" if self.mode == Mode::Gallery => Cmd::Mode(self.return_mode),
-                "space" => Cmd::Mode(if self.mode == Mode::Gallery {
-                    self.return_mode
-                } else {
-                    Mode::Gallery
-                }),
-                "enter" => Cmd::Open,
-                "f" => Cmd::Favorite,
-                "i" => Cmd::Inspector,
-                "backspace" => Cmd::Back,
-                "left" if self.mode == Mode::Columns => Cmd::Up,
-                "right"
-                    if self.mode == Mode::Columns
-                        && self.current().is_some_and(|i| self.index.container(i)) =>
-                {
-                    Cmd::Open
-                }
-                "left" => Cmd::Step(-1),
-                "right" => Cmd::Step(1),
-                "up" => Cmd::Step(-(self.columns as isize)),
-                "down" => Cmd::Step(self.columns as isize),
-                "home" => Cmd::Step(isize::MIN),
-                "end" => Cmd::Step(isize::MAX),
-                "0" | "1" | "2" | "3" | "4" | "5" => Cmd::Rate(key.parse().unwrap()),
-                "/" => {
-                    self.search.focus_handle(cx).focus(w, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                _ => return,
+            "left" => Cmd::Step(-1),
+            "right" => Cmd::Step(1),
+            "up" => Cmd::Step(-(self.columns as isize)),
+            "down" => Cmd::Step(self.columns as isize),
+            "pageup" | "pagedown" => {
+                let visible = self.scroll.0.borrow().last_item_size.map_or(1, |sz| {
+                    (f32::from(self.scroll.0.borrow().base_handle.bounds().size.height)
+                        / f32::from(sz.item.height).max(1.))
+                    .floor()
+                    .max(1.) as usize
+                });
+                let jump = (visible * self.columns) as isize;
+                Cmd::Step(if key == "pageup" { -jump } else { jump })
             }
+            "home" => Cmd::Step(isize::MIN),
+            "end" => Cmd::Step(isize::MAX),
+            "0" | "1" | "2" | "3" | "4" | "5" => Cmd::Rate(key.parse().unwrap()),
+            "/" => {
+                self.search.focus_handle(cx).focus(w, cx);
+                cx.stop_propagation();
+                return;
+            }
+            _ => return,
         };
-        self.command(action, w, cx);
+        if k.modifiers.shift
+            && let Cmd::Step(delta) = action
+        {
+            self.extend_selection(self.selected.saturating_add_signed(delta));
+            cx.notify();
+        } else {
+            self.command(action, w, cx);
+        }
         cx.stop_propagation();
     }
 }
