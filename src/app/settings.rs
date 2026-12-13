@@ -326,7 +326,7 @@ impl Workspace {
             .child(line())
             .child(switch(
                 "Smooth scrolling",
-                "Smooth mouse wheel steps and trackpad momentum.",
+                "Smooth wheel steps, trackpad scrolling and momentum.",
                 self.smooth_scroll,
                 "smooth_scroll",
                 |s| &mut s.smooth_scroll,

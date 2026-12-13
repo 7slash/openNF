@@ -684,9 +684,8 @@ impl Render for Workspace {
                     )
                 },
             )
-            .when(
-                self.mode == Mode::Grid && self.columns > cache::UPLOAD_LIMIT,
-                |el| el.child(cache::grid_uploads(self.cache.clone())),
-            )
+            .when(self.mode == Mode::Grid && self.columns > 1, |el| {
+                el.child(cache::grid_uploads(self.cache.clone()))
+            })
     }
 }

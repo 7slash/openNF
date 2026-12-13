@@ -2,6 +2,15 @@
 # Exercise a real offscreen GPUI Metal window. All files, preferences and
 # catalogs live in a disposable directory. Never open the user's library.
 set -euo pipefail
+if [[ $# -gt 0 && ( $# -ne 2 || $1 != --window ) ]]; then
+    echo "Usage: $0 [--window OUTPUT.csv]" >&2
+    exit 2
+fi
+if [[ $# -eq 2 ]]; then
+    output=$2
+    if [[ $output != /* ]]; then output="$PWD/$output"; fi
+    if [[ -e $output ]]; then echo "$output already exists" >&2; exit 1; fi
+fi
 cd "$(dirname "$0")/.."
 if [[ $(uname -s) != Darwin ]]; then
     echo "This offscreen renderer uses macOS Metal." >&2
@@ -40,6 +49,11 @@ for n in range(18):
 PY
 OPENNF_TEST_FOLDER="$work/images" "$work/visual"
 sqlite3 "$OPENNF_DATA_DIR/catalog.sqlite3" "UPDATE items SET tags='Label '||id, favorite=id%7=0, rating=id%6 WHERE id<=1200"
+if [[ $# -eq 2 ]]; then
+    sqlite3 "$OPENNF_DATA_DIR/preferences.sqlite3" "INSERT OR REPLACE INTO settings VALUES('zoom','1')"
+    python3 scripts/scroll-window.py "$work/probe" "$output"
+    exit
+fi
 sqlite3 "$OPENNF_DATA_DIR/preferences.sqlite3" "INSERT OR REPLACE INTO settings VALUES('zoom','0')"
 # A separate catalog builder keeps real disk and CPU work concurrent even
 # though GPUI's simulated executor drains its own tasks between timed frames.

@@ -1,6 +1,6 @@
 [package]
 name = "opennf"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 publish = false
 description = "An offline desktop catalog for files and volumes"
@@ -30,3 +30,7 @@ strip = true
 
 [features]
 visual-test = ["gpui_platform/test-support"]
+
+# See vendor/gpui_platform_macos/README.md for the display-link fix.
+[patch.crates-io]
+gpui_platform_macos = { path = "vendor/gpui_platform_macos" }

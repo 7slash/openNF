@@ -15,6 +15,8 @@ The following direct dependencies and license declarations come from the locked 
 | `unicode-segmentation` | 1.14.0 | Text navigation and selection | MIT OR Apache-2.0 |
 | `anyhow` | 1.0.105 | Error reporting | MIT OR Apache-2.0 |
 
+The macOS build includes a [modified copy of the GPUI 0.3.0 macOS backend](vendor/gpui_platform_macos/README.md). Its [Apache 2.0 license](vendor/gpui_platform_macos/LICENSE-APACHE) and [notice covering the display-link code](vendor/gpui_platform_macos/NOTICE) are included by the collector.
+
 The bundled SQLite library has a separate [public domain dedication](https://www.sqlite.org/copyright.html).
 
 ## Release notices

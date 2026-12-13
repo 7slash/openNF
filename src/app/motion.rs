@@ -296,7 +296,7 @@ impl Motion {
         }
         let now = cx.background_executor().now();
         let mut state = self.0.borrow_mut();
-        let (delta, coast) = Gesture::sample(
+        let (delta, smooth, speed) = Gesture::sample(
             &mut state.gesture,
             surface.pane,
             pair,
@@ -311,14 +311,16 @@ impl Motion {
         {
             state.active = None;
         }
-        // Use the lift as the time origin for the first momentum batch.
-        // This also measures display ticks before the first packet arrives.
-        let lift = event.touch_phase == TouchPhase::Ended && delta == px(0.);
-        if (delta == px(0.) && !lift) || !f32::from(delta).is_finite() {
+        // MayBegin wakes an idle display before the first distance arrives.
+        // Keep the same filter through a zero-distance lift.
+        let begin = event.touch_phase == TouchPhase::Started && delta == px(0.);
+        if (delta == px(0.) && !begin && event.touch_phase != TouchPhase::Ended)
+            || !f32::from(delta).is_finite()
+        {
             return;
         }
         let shown = surface.offset();
-        if (coast || lift)
+        if (begin || smooth)
             && event.source == ScrollSource::Pointer
             && !state.disabled
             && !cx.reduce_motion()
@@ -330,7 +332,7 @@ impl Motion {
                 }) => filter,
                 _ => Coast::new(shown, now),
             };
-            filter.push(delta, surface.max());
+            filter.input(delta, surface.max(), speed);
             state.active = Some(Animation {
                 surface: surface.clone(),
                 shown,
@@ -375,12 +377,12 @@ impl Motion {
                     })
                 }
                 Movement::Momentum(filter) => {
-                    let (value, done) = filter.sample(now);
+                    let (value, done) = filter.sample_frame(now, window.refresh_interval(cx));
                     let next = value.clamp(-max, px(0.));
                     (next, done || next != value)
                 }
             };
-            let redraw = (offset != next).then_some(a.surface.view);
+            let redraw = (offset != next || !finished).then_some(a.surface.view);
             if redraw.is_some() {
                 a.surface.set_offset(next);
                 a.shown = next;

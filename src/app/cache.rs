@@ -18,7 +18,8 @@ use std::{
 const EDGES: [u32; 8] = [48, 96, 176, 256, 320, 416, 512, 640];
 const WORKERS: usize = 2;
 const QUEUE_LIMIT: usize = 12;
-pub(super) const UPLOAD_LIMIT: usize = 6;
+const UPLOAD_LIMIT: usize = 6;
+const UPLOAD_BYTES: usize = 1024 * 1024;
 const CACHE_LIMIT: usize = 384;
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const AHEAD_BYTES: usize = 8 * 1024 * 1024;
@@ -66,7 +67,7 @@ impl Uploads {
         if entry.painted == 0 || entry.painted + 1 < frame {
             let bytes = image_bytes(image);
             // A single full-size gallery image may exceed the byte budget.
-            if self.count >= UPLOAD_LIMIT || (self.count > 0 && self.bytes + bytes > 1024 * 1024) {
+            if self.count >= UPLOAD_LIMIT || (self.count > 0 && self.bytes + bytes > UPLOAD_BYTES) {
                 self.deferred = true;
                 return None;
             }
@@ -189,7 +190,14 @@ impl Previews {
             };
             let Some(path) = path_at(i) else { continue };
             if let Some((path, entry)) = self.ready[level].get_key_value(path) {
-                if columns > UPLOAD_LIMIT && n < edge_row + columns && entry.image.is_some() {
+                // A narrow Retina grid can exceed the byte budget before
+                // it hits the count limit. Warm the oversized images first
+                // so the remaining row fits in one visible paint.
+                if columns > 1
+                    && n < edge_row + columns
+                    && let Some(image) = &entry.image
+                    && (columns > UPLOAD_LIMIT || image_bytes(image) > UPLOAD_BYTES / columns)
+                {
                     self.next_row.push(Key {
                         path: path.clone(),
                         level,

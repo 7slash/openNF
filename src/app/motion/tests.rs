@@ -88,6 +88,73 @@ fn wheel_lands_without_a_pause_or_reversal_at_any_input_phase() {
 }
 
 #[test]
+fn contact_and_momentum_share_one_velocity_across_jittery_frames() {
+    // A 60 Hz and a 120 Hz trackpad, with occasional packets crossing
+    // a display boundary. The requested velocity is constant through lift.
+    for input in [60, 120] {
+        let start = Instant::now();
+        let period = Duration::from_secs_f64(1. / 120.);
+        let mut gesture = None;
+        let mut coast = Coast::new(px(0.), start);
+        let mut shown = 0.;
+        let mut sent = 0;
+        Gesture::sample(
+            &mut gesture,
+            Pane::Primary,
+            gpui::point(px(0.), px(0.)),
+            TouchPhase::Started,
+            start,
+        );
+        for frame in 1..=180 {
+            let ideal = start + period * frame;
+            // Alternate between early and late execution of the frame
+            // callback, without changing which refresh presents the frame.
+            let now = if frame % 3 == 0 {
+                ideal + Duration::from_millis(2)
+            } else {
+                ideal - Duration::from_millis(1)
+            };
+            while sent < 5 * input / 4 {
+                let time = start + Duration::from_secs_f64((sent + 1) as f64 / input as f64);
+                if time > now {
+                    break;
+                }
+                sent += 1;
+                let (delta, smooth, speed) = Gesture::sample(
+                    &mut gesture,
+                    Pane::Primary,
+                    gpui::point(px(0.), px(-4800. / input as f32)),
+                    TouchPhase::Moved,
+                    time,
+                );
+                assert!(smooth);
+                coast.input(delta, px(10000.), speed);
+                if sent == input {
+                    Gesture::sample(
+                        &mut gesture,
+                        Pane::Primary,
+                        gpui::point(px(0.), px(0.)),
+                        TouchPhase::Ended,
+                        time,
+                    );
+                }
+            }
+            let (offset, _) = coast.sample_frame(now, Some(period));
+            let next = -offset.to_f64();
+            if (60..=150).contains(&frame) {
+                let step = next - shown;
+                assert!(
+                    (step - 40.).abs() < 1.5,
+                    "{input} Hz frame {frame} moved {step}"
+                );
+            }
+            shown = next;
+        }
+        assert_eq!(shown, 6000.);
+    }
+}
+
+#[test]
 fn tiny_coast_samples_survive_rounding_and_stay_in_bounds() {
     // At this depth each packet is smaller than an f32 offset increment.
     let start = Instant::now();
@@ -144,7 +211,11 @@ fn coalesced_fling_keeps_its_pace_and_lands_on_the_delivered_pixel() {
                     coast.push(Pixels::from(total - sent), px(3000.));
                     sent = total;
                 }
-                let (offset, finished) = coast.sample(start + Duration::from_secs_f64(time));
+                let nominal = if refresh == 0 { 120 } else { refresh };
+                let (offset, finished) = coast.sample_frame(
+                    start + Duration::from_secs_f64(time),
+                    Some(Duration::from_secs_f64(1. / nominal as f64)),
+                );
                 let next = offset.to_f64() + 2000.;
                 let rate = (next - shown) / dt;
                 assert!(shown <= next && next <= sent && sent - next < 220.);

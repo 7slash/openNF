@@ -394,3 +394,39 @@ fn all_visible_images_reach_the_atlas_and_redraws_stop(cx: &mut gpui::TestAppCon
         }
     });
 }
+
+#[cfg(feature = "visual-test")]
+#[gpui::test]
+fn five_column_grid_prepares_uploads_over_the_byte_budget(cx: &mut gpui::TestAppContext) {
+    let cache = cx.update(Previews::new);
+    let paths: [PathBuf; 5] = std::array::from_fn(|i| format!("{i}.jpg").into());
+    cx.add_empty_window().update(|w, cx| {
+        cache.update(cx, |cache, cx| {
+            let edge = px(320.) / w.scale_factor();
+            let level = level_for(w.pixel_snap(edge), w.scale_factor());
+            for path in &paths {
+                let frame = Frame::new(image::RgbaImage::new(320, 213));
+                let image = Arc::new(RenderImage::new([frame]));
+                cache.remember(
+                    Key {
+                        path: path.as_path().into(),
+                        level,
+                    },
+                    Some(image),
+                    cx,
+                );
+            }
+            cache.begin_frame();
+            cache.look_ahead(
+                (0..5, 5),
+                px(0.),
+                edge,
+                |i| paths.get(i.checked_sub(5)?).map(PathBuf::as_path),
+                w,
+                cx,
+            );
+            assert_eq!(cache.next_row.len(), 5);
+            assert_eq!(cache.uploads.count, 0);
+        });
+    });
+}
