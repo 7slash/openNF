@@ -1,0 +1,217 @@
+//! File kinds are available offline, independently of optional metadata readers.
+use std::{fs::File, io::Read, path::Path};
+
+use lofty::{
+    file::{AudioFile, TaggedFileExt},
+    probe::Probe,
+    tag::Accessor,
+};
+
+mod documents;
+mod movie;
+mod photo;
+#[cfg(test)]
+mod tests;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub enum Kind {
+    Folder,
+    Image,
+    Video,
+    Audio,
+    Document,
+    Archive,
+    Design,
+    Code,
+    Other,
+}
+
+fn extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+impl Kind {
+    pub const ALL: [Self; 9] = [
+        Self::Folder,
+        Self::Image,
+        Self::Video,
+        Self::Audio,
+        Self::Document,
+        Self::Archive,
+        Self::Design,
+        Self::Code,
+        Self::Other,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Folder => "Folder",
+            Self::Image => "Image",
+            Self::Video => "Video",
+            Self::Audio => "Audio",
+            Self::Document => "Document",
+            Self::Archive => "Archive",
+            Self::Design => "Design",
+            Self::Code => "Code",
+            Self::Other => "Other",
+        }
+    }
+
+    /// Classify a file without querying its source. Directories are identified by the scanner.
+    pub fn for_path(path: &Path) -> Self {
+        Self::from_extension(&extension(path))
+    }
+
+    fn from_extension(ext: &str) -> Self {
+        match ext {
+            "jpg" | "jpeg" | "jfif" | "jpe" | "png" | "apng" | "gif" | "tiff" | "tif" | "bmp"
+            | "webp" | "ico" | "icns" | "tga" | "heic" | "heif" | "hif" | "avif" | "jxl"
+            | "jp2" | "jpx" | "j2c" | "jpf" | "hdr" | "exr" | "dpx" | "pnm" | "pam" | "pgm"
+            | "pbm" | "ppm" | "qoi" | "dds" | "insp" | "mpo" | "raw" | "dng" | "cr2" | "cr3"
+            | "crw" | "arw" | "nef" | "nrw" | "orf" | "ori" | "raf" | "rw2" | "srw" | "rwl"
+            | "pef" | "3fr" | "fff" | "iiq" | "mos" | "mrw" | "srf" | "sr2" | "x3f" | "gpr"
+            | "kdc" | "dcr" | "erf" | "mef" => Self::Image,
+            "mp4" | "m4v" | "mov" | "qt" | "mkv" | "webm" | "avi" | "divx" | "mpg" | "mpeg"
+            | "wmv" | "flv" | "vob" | "mts" | "m2ts" | "m2v" | "dv" | "3gp" | "3g2" | "ogv"
+            | "mxf" | "r3d" | "braw" | "nev" | "crm" | "insv" | "lrv" | "h264" | "hevc" => {
+                Self::Video
+            }
+            "mp3" | "m4a" | "m4b" | "m4p" | "m4r" | "aac" | "alac" | "flac" | "ogg" | "oga"
+            | "opus" | "wav" | "wave" | "bwf" | "aif" | "aiff" | "aifc" | "caf" | "wma" | "wv"
+            | "ape" | "mpc" | "mid" | "midi" | "dsf" | "dsd" | "amr" | "mp2" => Self::Audio,
+            "pdf" | "doc" | "docx" | "docm" | "xls" | "xlsx" | "xlsm" | "ppt" | "pptx" | "pptm"
+            | "pages" | "numbers" | "key" | "odt" | "ods" | "odp" | "ott" | "rtf" | "rtfd"
+            | "txt" | "text" | "md" | "markdown" | "csv" | "tsv" | "epub" | "mobi" | "azw3"
+            | "eml" | "msg" | "srt" | "vtt" | "nfo" | "tex" | "log" => Self::Document,
+            "zip" | "zipx" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "txz" | "7z" | "rar" | "zst"
+            | "lz" | "lz4" | "cab" | "dmg" | "iso" | "img" | "sparseimage" | "jar" | "apk"
+            | "ipa" | "cbz" | "cbr" | "war" | "xar" | "pkg" | "deb" | "rpm" => Self::Archive,
+            "psd" | "psb" | "ai" | "eps" | "indd" | "idml" | "xd" | "fig" | "sketch" | "svg"
+            | "svgz" | "afphoto" | "afdesign" | "afpub" | "pxm" | "pxd" | "procreate" | "kra"
+            | "xcf" | "ora" | "cdr" | "c4d" | "blend" | "fbx" | "obj" | "gltf" | "glb" | "stl"
+            | "step" | "stp" | "dwg" | "dxf" | "usd" | "usdz" | "aep" | "prproj" | "drp"
+            | "otf" | "ttf" | "ttc" | "woff" | "woff2" => Self::Design,
+            "rs" | "c" | "h" | "cc" | "cpp" | "hpp" | "cs" | "m" | "mm" | "swift" | "go" | "py"
+            | "js" | "mjs" | "ts" | "tsx" | "jsx" | "vue" | "svelte" | "java" | "kt" | "rb"
+            | "php" | "sh" | "bash" | "zsh" | "ps1" | "sql" | "lua" | "dart" | "json" | "toml"
+            | "xml" | "yaml" | "yml" | "html" | "htm" | "css" | "scss" => Self::Code,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Enrichment is optional. Keep partial metadata if a reader encounters a damaged file.
+/// The caller supplies a fresh thumbnail path and never passes directories or symlinks.
+pub fn inspect(path: &Path, thumbnail_target: &Path) -> String {
+    let ext = extension(path);
+    let mut details = Details::default();
+    let _ = match Kind::from_extension(&ext) {
+        Kind::Image => photo::image(path, thumbnail_target, &ext, &mut details),
+        Kind::Audio => audio(path, thumbnail_target, &mut details),
+        Kind::Video
+            if matches!(
+                ext.as_str(),
+                "mp4" | "mov" | "qt" | "m4v" | "3gp" | "3g2" | "lrv"
+            ) =>
+        {
+            movie::inspect(path, &mut details)
+        }
+        Kind::Design if matches!(ext.as_str(), "psd" | "psb") => {
+            photo::photoshop(path, thumbnail_target, &mut details)
+        }
+        Kind::Design | Kind::Archive | Kind::Document => {
+            documents::inspect(path, thumbnail_target, &ext, &mut details)
+        }
+        _ => return String::new(),
+    };
+    details.0.join("\n")
+}
+
+#[derive(Default)]
+struct Details(Vec<String>);
+
+impl Details {
+    fn field(&mut self, name: &str, value: &str) {
+        let text: String = value
+            .chars()
+            .take(256)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let text = text.trim();
+        if !text.is_empty() {
+            self.0.push(format!("{name}: {text}"));
+        }
+    }
+
+    fn dimensions(&mut self, width: u32, height: u32) {
+        if width != 0 && height != 0 {
+            self.field("Dimensions", &format!("{width} × {height}"));
+        }
+    }
+
+    fn duration(&mut self, seconds: u64) {
+        let label = if seconds >= 3600 {
+            format!(
+                "{}:{:02}:{:02}",
+                seconds / 3600,
+                seconds / 60 % 60,
+                seconds % 60
+            )
+        } else {
+            format!("{}:{:02}", seconds / 60, seconds % 60)
+        };
+        self.field("Duration", &label);
+    }
+}
+
+fn prefix(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    File::open(path)?.take(limit).read_to_end(&mut data)?;
+    Ok(data)
+}
+
+fn audio(path: &Path, target: &Path, details: &mut Details) -> anyhow::Result<()> {
+    let file = Probe::open(path)?.guess_file_type()?.read()?;
+    let properties = file.properties();
+    if !properties.duration().is_zero() {
+        details.duration(properties.duration().as_secs());
+    }
+    if let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) {
+        for (name, value) in [
+            ("Artist", tag.artist()),
+            ("Album", tag.album()),
+            ("Title", tag.title()),
+            ("Genre", tag.genre()),
+        ] {
+            if let Some(value) = value {
+                details.field(name, &value);
+            }
+        }
+        if let Some(date) = tag.date() {
+            details.field("Year", &date.year.to_string());
+        }
+    }
+    if let Some(rate) = properties.sample_rate() {
+        details.field("Sample rate", &format!("{rate} Hz"));
+    }
+    if let Some(channels) = properties.channels() {
+        details.field("Channels", &channels.to_string());
+    }
+    if let Some(rate) = properties.audio_bitrate() {
+        details.field("Bitrate", &format!("{rate} kbps"));
+    }
+    let mut artwork = file.tags().iter().flat_map(|tag| tag.pictures());
+    if let Some(picture) = artwork
+        .clone()
+        .find(|p| p.pic_type() == lofty::picture::PictureType::CoverFront)
+        .or_else(|| artwork.next())
+    {
+        photo::embedded(picture.data(), target)?;
+    }
+    Ok(())
+}
+
+pub(crate) use documents::open_zip;

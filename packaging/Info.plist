@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>openNF</string>
+    <key>CFBundleExecutable</key>
+    <string>opennf</string>
+    <key>CFBundleIconFile</key>
+    <string>openNF.icns</string>
+    <key>CFBundleIdentifier</key>
+    <string>local.opennf.desktop</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>openNF</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.productivity</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>openNF reads files on drives you select to build searchable offline catalogs.</string>
+    <key>NSNetworkVolumesUsageDescription</key>
+    <string>openNF reads files on network volumes you select to build searchable offline catalogs.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>openNF reads files on your Desktop when you include it in a catalog.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>openNF reads files in Documents when you include that folder in a catalog.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>openNF reads files in Downloads when you include that folder in a catalog.</string>
+</dict>
+</plist>

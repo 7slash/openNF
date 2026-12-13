@@ -1,4 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#c026d3"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">O</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 128 128">
+ <defs>
+  <linearGradient id="base" x2=".25" y2="1"><stop stop-color="#35394a"/><stop offset="1" stop-color="#151720"/></linearGradient>
+  <linearGradient id="cap" x2=".3" y2="1"><stop stop-color="#aff2ff"/><stop offset="1" stop-color="#698aff"/></linearGradient>
+ </defs>
+ <rect x="2" y="2" width="124" height="124" rx="30" fill="url(#base)" stroke="#444859" stroke-width="2"/>
+ <path d="m19 76 45 22 45-22v9q0 3-4 5l-36 18q-5 2-10 0L23 90q-4-2-4-5Z" fill="#5466ef"/>
+ <path d="m19 55 45 22 45-22v9q0 3-4 5L69 87q-5 2-10 0L23 69q-4-2-4-5Z" fill="#658fff"/>
+ <path d="M23 38 58 20Q64 17 70 20L105 38Q112 42 105 46L70 64Q64 67 58 64L23 46Q16 42 23 38Z" fill="url(#cap)"/>
+ <path d="m43 42 20-10 21 10-20 10Z" fill="#252f60"/>
 </svg>

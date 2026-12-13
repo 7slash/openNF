@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="456" viewBox="0 0 440 228">
+ <defs>
+  <linearGradient id="metal" x2=".1" y2="1"><stop stop-color="#596271"/><stop offset=".14" stop-color="#434958"/><stop offset="1" stop-color="#242834"/></linearGradient>
+  <linearGradient id="rim" x2=".12" y2="1"><stop stop-color="#8b93a3"/><stop offset="1" stop-color="#464b57"/></linearGradient>
+  <linearGradient id="sky" x2=".3" y2="1"><stop stop-color="#635ac1"/><stop offset=".48" stop-color="#d98d91"/><stop offset=".72" stop-color="#ffcca5"/><stop offset="1" stop-color="#e09998"/></linearGradient>
+  <linearGradient id="cover" x2=".35" y2="1"><stop stop-color="#8ccaff"/><stop offset=".37" stop-color="#568bf5"/><stop offset="1" stop-color="#364ebe"/></linearGradient>
+  <linearGradient id="edge" x2="0" y2="1"><stop stop-color="#b0dcff"/><stop offset="1" stop-color="#607eff"/></linearGradient>
+  <radialGradient id="h"><stop stop-color="#3e64d4" stop-opacity=".22"/><stop offset="1" stop-color="#3658c8" stop-opacity="0"/></radialGradient>
+  <radialGradient id="s"><stop stop-color="#040814" stop-opacity=".84"/><stop offset="1" stop-color="#040814" stop-opacity="0"/></radialGradient>
+  <pattern id="dots" width="15" height="15" patternUnits="userSpaceOnUse"><circle cx="6" cy="4" r=".88" fill="#858ea8" opacity=".32"/></pattern>
+  <clipPath id="tile"><rect x="170" y="26" width="143" height="112" rx="7"/></clipPath>
+ </defs>
+ <ellipse fill="url(#h)" cx="220" cy="119" rx="205" ry="109"/>
+ <path d="M45 54H395V174H45Z" fill="url(#dots)"/>
+ <ellipse cx="220" cy="191" rx="139" ry="22" fill="url(#s)"/>
+ <g fill="none" stroke="#819bd4" opacity=".62"><path d="M68 105h11m-5.5-5.5v11M116 45h7m-3.5-3.5v7M348 132h9m-4.5-4.5v9M310 180h6m-3-3v6M335 48h6m-3-3v6"/></g>
+ <path d="M120 171 111 73Q110 62 121 62H168L184 74H297Q308 74 307 85L298 172Z" fill="url(#metal)" stroke="url(#rim)" stroke-width="1.5"/>
+ <g transform="rotate(-12 196 105)"><rect x="133" y="49" width="120" height="99" rx="8" fill="#deddea" stroke="#fff"/><path d="M147 65h37m-37 10h85m-85 8h69m-69 8h79m-79 8h38" stroke="#878ba0" stroke-width="3" stroke-linecap="round"/></g>
+ <g transform="rotate(9 234 115)">
+  <rect x="166" y="22" width="151" height="120" rx="10" fill="#efebf6"/>
+  <g clip-path="url(#tile)">
+   <path d="M169 24h146v120H169Z" fill="url(#sky)"/>
+   <circle cx="265" cy="62" r="16" fill="#fff0c6"/>
+   <path d="m169 89 21-22 12 6 17-19 21 19 9-5 19 15 19-23 28 18v54H169" fill="#876f9d"/>
+   <path d="m169 100 29-24 12 8 14-12 20 15 15-10 13 6 21-14 22 7v55H169" fill="#4f5384"/>
+   <path d="m169 81 21-12 32 20 25 10 25-10 42-16v68H169" fill="#293969"/>
+  </g>
+ </g>
+ <path d="M126 185Q119 185 118 175L110 107Q109 97 119 97H200Q207 97 211 101L218 108Q222 112 229 112H308Q316 112 314 124L304 180Q303 190 292 190Z" fill="#273c98" stroke="#445bd1"/>
+ <path d="M128 182Q120 182 119 173L111 105Q110 95 120 95H200Q207 95 211 99L218 106Q222 110 229 110H308Q316 110 314 122L304 177Q303 186 293 186Z" fill="url(#cover)" stroke="url(#edge)" stroke-width="1.6"/>
+ <path d="M124 111h40" stroke="#cae4ff" stroke-width="3" stroke-linecap="round" opacity=".85"/>
+ <g transform="translate(211 146)" fill="#e2efff">
+  <path d="m-20-4 20-10L20-4 0 6Z"/><path d="M-20 1 0 11 20 1v4L0 15-20 5Z"/>
+ </g>
+</svg>

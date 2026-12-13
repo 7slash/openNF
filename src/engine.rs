@@ -1,0 +1,301 @@
+//! A catalog is a local snapshot. Reading and annotating it never touches a source disk.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, TransactionBehavior, params};
+
+use crate::media::Kind;
+
+mod scan;
+#[cfg(test)]
+mod tests;
+
+// Store paths as native bytes. Two non-UTF-8 filenames can have identical display strings.
+#[cfg(unix)]
+fn encode(path: &Path) -> &[u8] {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes()
+}
+
+#[cfg(unix)]
+fn decode(bytes: Vec<u8>) -> PathBuf {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    OsString::from_vec(bytes).into()
+}
+
+#[cfg(windows)]
+fn encode(path: &Path) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+#[cfg(windows)]
+fn decode(bytes: Vec<u8>) -> PathBuf {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    let units = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect::<Vec<_>>();
+    OsString::from_wide(&units).into()
+}
+
+#[derive(Clone, Debug)]
+pub struct Library {
+    dir: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanOptions {
+    pub hidden: bool,
+    pub previews: bool,
+    pub archives: bool,
+    /// One includes only the direct children of the source. None scans every level.
+    pub max_depth: Option<usize>,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            hidden: false,
+            previews: true,
+            archives: true,
+            max_depth: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Catalog {
+    pub id: i64,
+    pub name: String,
+    pub root: PathBuf,
+    pub scanned: i64,
+    /// Includes folders and virtual entries in ZIP files.
+    pub count: usize,
+    /// Logical size of files on disk. ZIP members aren't counted a second time.
+    pub bytes: u64,
+    pub skipped: usize,
+    pub options: ScanOptions,
+}
+
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub id: i64,
+    pub catalog_id: i64,
+    /// Relative to the catalog root. Entries inside ZIP files include the ZIP in this path.
+    pub path: PathBuf,
+    pub kind: Kind,
+    pub size: u64,
+    pub modified: i64,
+    pub created: i64,
+    pub thumbnail: Option<PathBuf>,
+    pub details: String,
+    pub rating: u8,
+    pub favorite: bool,
+    pub tags: String,
+    pub note: String,
+    pub archived: bool,
+}
+
+impl Library {
+    pub fn open(data_dir: &Path) -> Result<Self> {
+        fs::create_dir_all(data_dir.join("thumbnails"))
+            .with_context(|| format!("Cannot create library in {}", data_dir.display()))?;
+        let library = Self {
+            dir: data_dir.canonicalize()?,
+        };
+        library.connect()?.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE IF NOT EXISTS catalogs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, root BLOB UNIQUE NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 1,
+                scanned INTEGER NOT NULL, item_count INTEGER NOT NULL,
+                bytes INTEGER NOT NULL, skipped INTEGER NOT NULL,
+                hidden INTEGER NOT NULL, previews INTEGER NOT NULL,
+                archives INTEGER NOT NULL, max_depth INTEGER
+             );
+             CREATE TABLE IF NOT EXISTS items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                catalog_id INTEGER NOT NULL REFERENCES catalogs(id) ON DELETE CASCADE,
+                path BLOB NOT NULL, folder INTEGER NOT NULL, archived INTEGER NOT NULL,
+                size INTEGER NOT NULL, modified INTEGER NOT NULL, nanos INTEGER NOT NULL,
+                created INTEGER NOT NULL, thumbnail TEXT, details TEXT NOT NULL,
+                rating INTEGER NOT NULL DEFAULT 0 CHECK(rating BETWEEN 0 AND 5),
+                favorite INTEGER NOT NULL DEFAULT 0,
+                tags TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
+                UNIQUE(catalog_id, path)
+             );",
+        )?;
+        Ok(library)
+    }
+
+    fn connect(&self) -> Result<Connection> {
+        let db = Connection::open(self.dir.join("catalog.sqlite3"))?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        Ok(db)
+    }
+
+    pub fn catalogs(&self) -> Result<Vec<Catalog>> {
+        Self::read_catalogs(&self.connect()?)
+    }
+
+    /// Hold one read transaction so another process cannot publish a scan
+    /// between reading the sources and reading the items that refer to them.
+    pub(crate) fn snapshot(&self) -> Result<(Vec<Catalog>, Vec<Item>)> {
+        let mut db = self.connect()?;
+        let tx = db.transaction()?;
+        let pair = (Self::read_catalogs(&tx)?, self.read_items(&tx)?);
+        tx.commit()?;
+        Ok(pair)
+    }
+
+    fn read_catalogs(db: &Connection) -> Result<Vec<Catalog>> {
+        let mut statement = db.prepare(
+            "SELECT id,root,scanned,item_count,bytes,skipped,hidden,previews,archives,max_depth
+             FROM catalogs ORDER BY id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let root = decode(row.get(1)?);
+            Ok(Catalog {
+                id: row.get(0)?,
+                name: source_name(&root),
+                root,
+                scanned: row.get(2)?,
+                count: row.get(3)?,
+                bytes: row.get(4)?,
+                skipped: row.get(5)?,
+                options: ScanOptions {
+                    hidden: row.get(6)?,
+                    previews: row.get(7)?,
+                    archives: row.get(8)?,
+                    max_depth: row.get(9)?,
+                },
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn items(&self) -> Result<Vec<Item>> {
+        self.read_items(&self.connect()?)
+    }
+
+    fn read_items(&self, db: &Connection) -> Result<Vec<Item>> {
+        let mut statement = db.prepare(
+            "SELECT id,catalog_id,path,folder,size,modified,created,thumbnail,details,
+                    rating,favorite,tags,note,archived FROM items",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let path = decode(row.get(2)?);
+            let kind = if row.get::<_, bool>(3)? {
+                Kind::Folder
+            } else {
+                Kind::for_path(&path)
+            };
+            Ok(Item {
+                id: row.get(0)?,
+                catalog_id: row.get(1)?,
+                path,
+                kind,
+                size: row.get(4)?,
+                modified: row.get(5)?,
+                created: row.get(6)?,
+                thumbnail: row
+                    .get::<_, Option<String>>(7)?
+                    .and_then(|name| self.thumbnail(&name)),
+                details: row.get(8)?,
+                rating: row.get(9)?,
+                favorite: row.get(10)?,
+                tags: row.get(11)?,
+                note: row.get(12)?,
+                archived: row.get(13)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn scan(
+        &self,
+        root: &Path,
+        options: ScanOptions,
+        cancel: &AtomicBool,
+        progress: impl Fn(usize, &Path),
+    ) -> Result<Catalog> {
+        scan::run(self, root, options, cancel, &progress)
+    }
+
+    pub fn annotate(
+        &self,
+        id: i64,
+        rating: u8,
+        favorite: bool,
+        tags: &str,
+        note: &str,
+    ) -> Result<()> {
+        ensure!(rating <= 5, "Ratings range from zero to five");
+        let updated = self.connect()?.execute(
+            "UPDATE items SET rating=?,favorite=?,tags=?,note=? WHERE id=?",
+            params![rating, favorite, tags, note, id],
+        )?;
+        ensure!(updated == 1, "This item is no longer in the catalog");
+        Ok(())
+    }
+
+    pub fn remove(&self, catalog_id: i64) -> Result<()> {
+        let mut db = self.connect()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let outdated = thumbnail_names(&tx, catalog_id)?;
+        let removed = tx.execute("DELETE FROM catalogs WHERE id=?", [catalog_id])?;
+        ensure!(removed == 1, "This catalog no longer exists");
+        tx.commit()?;
+        self.discard_thumbnails(outdated);
+        Ok(())
+    }
+
+    fn thumbnail(&self, name: &str) -> Option<PathBuf> {
+        // Only accept names the scanner generates, even if a database has been tampered with.
+        let (token, index) = name.strip_suffix(".jpg")?.split_once('/')?;
+        if token.len() != 32
+            || !token.bytes().all(|c| c.is_ascii_hexdigit())
+            || index.is_empty()
+            || !index.bytes().all(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        Some(self.dir.join("thumbnails").join(name))
+    }
+
+    fn discard_thumbnails(&self, names: Vec<String>) {
+        for name in names {
+            if let Some(path) = self.thumbnail(&name) {
+                let _ = fs::remove_file(&path);
+                if let Some(parent) = path.parent() {
+                    let _ = fs::remove_dir(parent);
+                }
+            }
+        }
+    }
+}
+
+fn thumbnail_names(db: &Connection, catalog_id: i64) -> Result<Vec<String>> {
+    let mut statement =
+        db.prepare("SELECT thumbnail FROM items WHERE catalog_id=? AND thumbnail IS NOT NULL")?;
+    let names = statement.query_map([catalog_id], |row| row.get(0))?;
+    Ok(names.collect::<rusqlite::Result<_>>()?)
+}
+
+fn source_name(root: &Path) -> String {
+    root.file_name()
+        .unwrap_or(root.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
