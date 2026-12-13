@@ -24,7 +24,7 @@ Scans run in the background. Canceling a scan leaves the last committed snapshot
 
 Open **Settings** at the bottom of the sidebar or press **Cmd/Ctrl + comma**. Changes save automatically.
 
-- **General** sets the view, sidebar, inspector and mouse wheel animation. The app respects the system's reduced motion preference.
+- **General** sets the view, sidebar, inspector and smooth scrolling. The app respects the system's reduced motion preference.
 - **Browsing** adjusts thumbnail size, grid details, row density and sort order.
 - **Scanning** sets depth, hidden files, previews and ZIP indexing for new catalogs. Refresh opens with the options saved for that catalog.
 
@@ -112,13 +112,17 @@ Set `OPENNF_DATA_DIR` to use a separate directory. The browser keeps the working
 
 ## Scrolling and performance
 
-Trackpad input keeps native pixel precision and momentum. Discrete wheel steps animate on GPUI frame callbacks by default. The app leaves thermal throttling enabled and disables GPUI's additional frame interval limits for inactive windows and low power mode. This can increase energy use during scrolling.
+Trackpad gestures that report finger contact move the view directly. After a finger lifts, the system can send [momentum events](https://developer.apple.com/documentation/appkit/nsevent/momentumphase) unevenly. With **Smooth scrolling** enabled, openNF distributes this movement across GPUI display callbacks over about 33 ms. It also smooths continuous input from drivers that omit gesture phases. A new gesture or direction change interrupts this motion. Discrete wheel steps settle on the target pixel. Turn smoothing off in **Settings → General** for immediate updates throughout.
+
+The app leaves thermal throttling enabled and disables GPUI's additional frame interval limits for inactive windows and low power mode. This can increase energy use during scrolling.
 
 Only visible thumbnails enter the decode queue. Two workers decode previews, and the renderer limits new image uploads per frame. During fast scrolling a placeholder may appear until a preview is ready. Catalog scans run at low priority. The previous snapshot stays browsable while the new one loads.
 
 On macOS run [the scrolling benchmark](scripts/scroll-bench.sh) with `./scripts/scroll-bench.sh` to measure all five views in a release build. The script generates 1,800 image entries and 1,200 tags in a temporary library, starts a 2,880-file scan in a separate process, and scrolls each view for 180 frames. It uses Python 3 and the SQLite command line tools and removes its fixtures on exit.
 
-The benchmark reports input through offscreen GPUI drawing, including layout, paint and texture admission. It counts frames over 6.94 ms (144 Hz) and 16.67 ms (60 Hz). The test executor drains background tasks between samples. Display presentation, compositing and actual refresh cadence require separate measurements on the target hardware.
+The benchmark reports input through offscreen GPUI drawing, including layout, paint and texture admission. It counts frames over 6.94 ms (144 Hz) and 16.67 ms (60 Hz). The test executor drains background tasks between samples.
+
+A second pass simulates a decelerating scroll with unevenly delivered events at 60, 120 and 144 Hz display rates. It checks for reversals, lost distance and repeated pixel positions after input starts, counting pauses only while the intended speed is at least one device pixel per tick. Display presentation, compositing and actual refresh cadence require separate measurements on the target hardware.
 
 In one 0.2.0 release run on an Apple M1 Pro, the viewport measured 2,560 × 1,377 logical pixels at 2× scale. The background scan ran throughout all 900 samples. The slowest frame took 3.05 ms. The 95th percentile was 2.53 ms in Grid, 1.68 ms in List, 0.99 ms in Details, 0.88 ms in Columns and 0.64 ms in Gallery. These figures describe that workload on this machine.
 

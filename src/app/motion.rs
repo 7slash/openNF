@@ -1,11 +1,13 @@
-//! Only discrete wheel notches need interpolation. GPUI handles trackpad and
-//! touch deltas, including platform momentum, directly on the same handle.
+//! Frame-paced wheel and momentum scrolling on the same GPUI scroll handles
+//! used by direct gestures, keyboard navigation and scrollbar drags.
+mod pixels;
 use gpui::{
     AnyElement, App, Bounds, DispatchPhase, Div, Element, ElementId, EntityId, GlobalElementId,
     Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, Pixels, ScrollDelta,
     ScrollEvent, ScrollHandle, ScrollSource, SpringConfig, SpringState, Stateful,
-    StatefulInteractiveElement, UniformList, UniformListScrollHandle, Window, px,
+    StatefulInteractiveElement, TouchPhase, UniformList, UniformListScrollHandle, Window, px,
 };
+use pixels::{Coast, Gesture};
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
 // Critical damping. A single notch travels 95% of the way in about 74 ms.
@@ -51,6 +53,31 @@ impl Travel {
 
     fn position(&self) -> Pixels {
         self.target + px(self.remaining.position)
+    }
+
+    fn sample(
+        &mut self,
+        now: Instant,
+        shown: Pixels,
+        max: Pixels,
+        scale: f32,
+        snap: impl Fn(Pixels) -> Pixels,
+    ) -> (Pixels, bool) {
+        self.advance(now);
+        let target = self.target.clamp(-max, px(0.));
+        let next = wheel_position(
+            shown,
+            self.position().clamp(-max, px(0.)),
+            target,
+            px(1. / scale),
+            snap,
+        );
+        // A new notch arriving during the last few pixels must continue
+        // from the position we actually displayed.
+        if next != self.position() {
+            self.remaining.position = f32::from(next - self.target);
+        }
+        (next, next == target)
     }
 }
 
@@ -99,10 +126,47 @@ impl Surface {
     }
 }
 
+enum Movement {
+    Wheel(Travel),
+    Momentum(Coast),
+}
+
 struct Animation {
     surface: Surface,
     shown: Pixels,
-    travel: Travel,
+    movement: Movement,
+}
+
+impl Animation {
+    fn matches(&self, surface: &Surface) -> bool {
+        self.surface.pane == surface.pane && self.shown == surface.offset()
+    }
+}
+
+// The spring converges asymptotically. Finish its last few physical pixels
+// without an intermediate stationary frame followed by a one-pixel jump.
+fn wheel_position(
+    shown: Pixels,
+    next: Pixels,
+    target: Pixels,
+    device_pixel: Pixels,
+    snap: impl Fn(Pixels) -> Pixels,
+) -> Pixels {
+    let remaining = snap(target) - snap(shown);
+    if remaining == px(0.) || snap(next) == snap(target) {
+        return target;
+    }
+    let direction = f32::from(remaining).signum();
+    if remaining.abs() <= device_pixel * 4. && (snap(next) - snap(shown)) * direction <= px(0.) {
+        let advanced = snap(shown) + device_pixel * direction;
+        if snap(advanced) == snap(target) {
+            target
+        } else {
+            advanced
+        }
+    } else {
+        next
+    }
 }
 
 #[derive(Default)]
@@ -110,6 +174,7 @@ struct State {
     disabled: bool,
     frame_pending: bool,
     active: Option<Animation>,
+    gesture: Option<Gesture>,
     chooser: UniformListScrollHandle,
     secondary: (i64, UniformListScrollHandle),
     inspector: (i64, ScrollHandle),
@@ -124,11 +189,14 @@ impl Motion {
         state.disabled = !enabled;
         if !enabled {
             state.active = None;
+            state.gesture = None;
         }
     }
 
     pub(super) fn cancel(&self) {
-        self.0.borrow_mut().active = None;
+        let mut state = self.0.borrow_mut();
+        state.active = None;
+        state.gesture = None;
     }
 
     pub(super) fn primary(
@@ -192,29 +260,87 @@ impl Motion {
         .into_any_element()
     }
 
-    fn push(&self, surface: &Surface, delta: Pixels, now: Instant) -> bool {
+    fn wheel(&self, surface: &Surface, delta: Pixels, now: Instant) -> bool {
         let mut state = self.0.borrow_mut();
+        state.gesture = None;
         if state.disabled {
             return false;
         }
         let shown = surface.offset();
-        let max = surface.max();
-        let mut animation = state
-            .active
-            .take()
-            .filter(|a| a.surface.pane == surface.pane && a.shown == shown)
-            .unwrap_or_else(|| Animation {
-                surface: surface.clone(),
-                shown,
-                travel: Travel::new(shown, now),
-            });
-        animation.travel.push(shown, delta, max, now);
-        if animation.travel.target == shown {
-            // A wheel event at a boundary can still reach an outer scroller.
+        let mut travel = match state.active.take().filter(|a| a.matches(surface)) {
+            Some(Animation {
+                movement: Movement::Wheel(travel),
+                ..
+            }) => travel,
+            _ => Travel::new(shown, now),
+        };
+        travel.push(shown, delta, surface.max(), now);
+        if travel.target == shown {
             return false;
         }
-        state.active = Some(animation);
+        state.active = Some(Animation {
+            surface: surface.clone(),
+            shown,
+            movement: Movement::Wheel(travel),
+        });
         true
+    }
+
+    fn pixels(&self, surface: &Surface, event: &ScrollEvent, window: &Window, cx: &mut App) {
+        let ScrollDelta::Pixels(pair) = event.delta else {
+            return;
+        };
+        if event.touch_phase == TouchPhase::Cancelled {
+            self.cancel();
+            return;
+        }
+        let now = cx.background_executor().now();
+        let mut state = self.0.borrow_mut();
+        let (delta, coast) = Gesture::sample(
+            &mut state.gesture,
+            surface.pane,
+            pair,
+            event.touch_phase,
+            now,
+        );
+        if event.touch_phase == TouchPhase::Started
+            || state
+                .active
+                .as_ref()
+                .is_some_and(|a| !a.matches(surface) || matches!(a.movement, Movement::Wheel(_)))
+        {
+            state.active = None;
+        }
+        if delta == px(0.) || !f32::from(delta).is_finite() {
+            return;
+        }
+        let shown = surface.offset();
+        if coast && event.source == ScrollSource::Pointer && !state.disabled && !cx.reduce_motion()
+        {
+            let mut filter = match state.active.take() {
+                Some(Animation {
+                    movement: Movement::Momentum(filter),
+                    ..
+                }) => filter,
+                _ => Coast::new(shown, now),
+            };
+            filter.push(delta, surface.max());
+            state.active = Some(Animation {
+                surface: surface.clone(),
+                shown,
+                movement: Movement::Momentum(filter),
+            });
+            drop(state);
+            self.schedule(window);
+        } else {
+            state.active = None;
+            drop(state);
+            let next = (shown + delta).clamp(-surface.max(), px(0.));
+            if shown != next {
+                surface.set_offset(next);
+                cx.notify(surface.view);
+            }
+        }
     }
 
     fn schedule(&self, window: &Window) {
@@ -234,10 +360,20 @@ impl Motion {
                 state.active = None;
                 return;
             }
-            a.travel.advance(cx.background_executor().now());
+            let now = cx.background_executor().now();
             let max = a.surface.max();
-            let next = a.travel.position().clamp(-max, px(0.));
-            let finished = next == a.travel.target.clamp(-max, px(0.));
+            let (next, finished) = match &mut a.movement {
+                Movement::Wheel(travel) => {
+                    travel.sample(now, offset, max, window.scale_factor(), |p| {
+                        window.pixel_snap(p)
+                    })
+                }
+                Movement::Momentum(filter) => {
+                    let (value, done) = filter.sample(now);
+                    let next = value.clamp(-max, px(0.));
+                    (next, done || next != value)
+                }
+            };
             let redraw = (offset != next).then_some(a.surface.view);
             if redraw.is_some() {
                 a.surface.set_offset(next);
@@ -323,13 +459,12 @@ impl Element for WheelArea {
         let hitbox = hitbox.clone();
         let line = window.line_height();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            if phase == DispatchPhase::Capture {
-                if event.delta.precise() {
-                    motion.cancel();
-                }
+            if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
                 return;
             }
-            if !hitbox.should_handle_scroll(window) {
+            if event.delta.precise() {
+                motion.pixels(&surface, event, window, cx);
+                cx.stop_propagation();
                 return;
             }
             // Both a horizontal swipe and a vertical wheel browse the strip.
@@ -344,10 +479,9 @@ impl Element for WheelArea {
                 if delta == px(0.) || !f32::from(delta).is_finite() {
                     return;
                 }
-                if !event.delta.precise()
-                    && event.source == ScrollSource::Pointer
+                if event.source == ScrollSource::Pointer
                     && !cx.reduce_motion()
-                    && motion.push(&surface, delta, cx.background_executor().now())
+                    && motion.wheel(&surface, delta, cx.background_executor().now())
                 {
                     motion.schedule(window);
                 } else {
@@ -365,16 +499,18 @@ impl Element for WheelArea {
             let ScrollDelta::Lines(lines) = event.delta else {
                 return;
             };
+            if lines.y == 0. || !lines.y.is_finite() {
+                cx.stop_propagation();
+                return;
+            }
             if event.source != ScrollSource::Pointer
                 || event.modifiers.modified()
-                || lines.y == 0.
-                || !lines.y.is_finite()
                 || cx.reduce_motion()
             {
                 motion.cancel();
                 return;
             }
-            if motion.push(&surface, line * lines.y, cx.background_executor().now()) {
+            if motion.wheel(&surface, line * lines.y, cx.background_executor().now()) {
                 cx.stop_propagation();
                 motion.schedule(window);
             }
@@ -383,109 +519,4 @@ impl Element for WheelArea {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn wheel_travel_is_independent_of_display_rate() {
-        let start = Instant::now();
-        let at = |hz: u32| {
-            let mut travel = Travel::new(px(0.), start);
-            travel.push(px(0.), px(-80.), px(1_000.), start);
-            let mut previous = px(0.);
-            for frame in 1..=hz / 12 {
-                travel.advance(start + Duration::from_secs_f64(frame as f64 / hz as f64));
-                assert!(travel.position() < previous && travel.position() > px(-80.));
-                previous = travel.position();
-            }
-            travel.advance(start + Duration::from_millis(250));
-            assert_eq!(travel.position(), px(-80.));
-            previous
-        };
-        assert!((at(60) - at(144)).abs() < px(0.001));
-    }
-
-    #[test]
-    fn same_direction_accumulates_and_reversal_discards_unseen_distance() {
-        let start = Instant::now();
-        let mut travel = Travel::new(px(-20.), start);
-        travel.push(px(-20.), px(-40.), px(100.), start);
-        travel.push(px(-20.), px(-50.), px(100.), start);
-        assert_eq!(travel.target, px(-100.));
-        let tick = start + Duration::from_millis(10);
-        travel.advance(tick);
-        let shown = travel.position();
-        assert!(shown < px(-20.) && shown > px(-60.));
-        travel.push(shown, px(12.), px(100.), tick);
-        assert_eq!(travel.target, shown + px(12.));
-        travel.advance(tick + Duration::from_millis(7));
-        assert!(travel.position() > shown);
-        travel.push(
-            travel.position(),
-            px(200.),
-            px(100.),
-            tick + Duration::from_millis(7),
-        );
-        travel.advance(start + Duration::from_secs(1));
-        assert_eq!(travel.position(), px(0.));
-    }
-
-    #[cfg(feature = "visual-test")]
-    #[gpui::test]
-    fn native_pixels_and_disabled_wheels_bypass_easing(cx: &mut gpui::TestAppContext) {
-        use gpui::{Context, ParentElement, Render, Styled, div, point, size, uniform_list};
-
-        struct PaneTest(Motion, UniformListScrollHandle);
-        impl Render for PaneTest {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let list = uniform_list("rows", 100, |range, _, _| {
-                    range.map(|_| div().h(px(20.))).collect::<Vec<_>>()
-                })
-                .size_full();
-                div()
-                    .size_full()
-                    .line_height(px(20.))
-                    .child(self.0.primary(list, &self.1))
-            }
-        }
-
-        let motion = Motion::default();
-        let scroll = UniformListScrollHandle::new();
-        let (_, cx) = cx.add_window_view(|_, _| PaneTest(motion.clone(), scroll.clone()));
-        cx.simulate_resize(size(px(400.), px(300.)));
-        cx.run_until_parked();
-        let offset = || scroll.0.borrow().base_handle.offset().y;
-        let wheel = ScrollEvent {
-            position: point(px(80.), px(80.)),
-            delta: ScrollDelta::Lines(point(0., -1.)),
-            ..Default::default()
-        };
-        cx.simulate_event(wheel.clone());
-        cx.simulate_event(wheel.clone());
-        assert_eq!(offset(), px(0.));
-        cx.executor().advance_clock(Duration::from_millis(16));
-        assert_eq!(cx.update(|w, cx| w.simulate_next_frame(cx)), 1);
-        let eased = offset();
-        assert!(px(-40.) < eased && eased < px(0.));
-
-        cx.simulate_event(ScrollEvent {
-            delta: ScrollDelta::Pixels(point(px(0.), px(-3.25))),
-            ..wheel.clone()
-        });
-        assert_eq!(offset(), eased - px(3.25));
-        cx.executor().advance_clock(Duration::from_millis(200));
-        cx.update(|w, cx| w.simulate_next_frame(cx));
-        assert_eq!(offset(), eased - px(3.25));
-
-        cx.simulate_event(wheel.clone());
-        motion.set_enabled(false);
-        cx.executor().advance_clock(Duration::from_millis(200));
-        cx.update(|w, cx| w.simulate_next_frame(cx));
-        let before = offset();
-        assert_eq!(before, eased - px(3.25));
-        cx.simulate_event(wheel);
-        assert_eq!(offset(), before - px(20.));
-        assert!(motion.0.borrow().active.is_none());
-    }
-}
+mod tests;

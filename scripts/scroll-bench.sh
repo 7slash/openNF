@@ -19,7 +19,7 @@ cargo build --release --features visual-test --locked --bin opennf
 target=$(cargo metadata --locked --no-deps --format-version 1 | plutil -extract target_directory raw -o - -)
 cp "$target/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release/opennf" "$work/visual"
 export OPENNF_DATA_DIR="$work/library" OPENNF_RENDER="$work/frame.png"
-unset OPENNF_TEST_FOLDER OPENNF_KEYS OPENNF_QUERY OPENNF_DIALOG OPENNF_SCROLL_FRAMES OPENNF_SCROLL_PX OPENNF_WIDTH OPENNF_HEIGHT
+unset OPENNF_TEST_FOLDER OPENNF_KEYS OPENNF_QUERY OPENNF_DIALOG OPENNF_SCROLL_FRAMES OPENNF_SCROLL_PX OPENNF_WIDTH OPENNF_HEIGHT OPENNF_SCROLL_COAST
 mkdir "$work/images" "$work/background"
 # Write original, plain PPM fixtures. Hard links keep the source small. The
 # scanner reads each path individually and writes a separate offline preview.
@@ -54,3 +54,9 @@ for mode in 1 2 3 4 5; do
 done
 wait "$worker"
 worker=""
+# Separately measure motion between input events, starting each viewport at
+# the top. These tests advance GPUI's clock, independent of the host monitor.
+unset OPENNF_SCROLL_FRAMES OPENNF_SCROLL_PX
+for mode in 1 2 3 4 5; do
+    OPENNF_KEYS="cmd-$mode" OPENNF_SCROLL_COAST=1 "$work/visual"
+done

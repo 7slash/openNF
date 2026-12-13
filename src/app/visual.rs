@@ -81,6 +81,12 @@ pub fn render_test(lib: Library, prefs: Settings, output: PathBuf) -> anyhow::Re
         let frames = value.parse::<usize>()?.clamp(1, 100_000);
         measure_scroll(&mut cx, handle, frames, dimension("OPENNF_SCROLL_PX", 40.))?;
     }
+    if std::env::var_os("OPENNF_SCROLL_COAST").is_some() {
+        for hz in [60, 120, 144] {
+            measure_coast(&mut cx, handle, hz)?;
+        }
+        return Ok(());
+    }
     let pixels = cx.capture_screenshot(handle.into())?;
     pixels.save(output)?;
     Ok(())
@@ -110,7 +116,7 @@ fn measure_scroll(
     })?;
     let mut moved = 0;
     let mut previous = scroll.offset();
-    for _ in 0..frames {
+    for i in 0..frames {
         let start = Instant::now();
         cx.update_window(handle.into(), |_, w, cx| {
             w.simulate_next_frame(cx);
@@ -118,6 +124,11 @@ fn measure_scroll(
             let event = ScrollEvent {
                 position: bounds.center(),
                 delta: ScrollDelta::Pixels(point(px(0.), px(-delta))),
+                touch_phase: if i == 0 {
+                    TouchPhase::Started
+                } else {
+                    TouchPhase::Moved
+                },
                 ..Default::default()
             };
             w.dispatch_event(event.to_platform_input(), cx);
@@ -144,6 +155,85 @@ fn measure_scroll(
         p(100),
         over(144.),
         over(60.)
+    );
+    Ok(())
+}
+
+/// Replay a synthetic one-second deceleration. A 60 Hz source sometimes
+/// delivers two samples together, even on a faster display. Count stationary
+/// painted positions only where the ideal motion is at least a device pixel.
+fn measure_coast(
+    cx: &mut VisualTestAppContext,
+    handle: WindowHandle<Workspace>,
+    hz: u32,
+) -> anyhow::Result<()> {
+    let (mode, scroll) = handle.update(cx, |s, _, _| (s.mode, s.viewport()))?;
+    let axis = |p: Point<Pixels>| if mode == Mode::Gallery { p.x } else { p.y };
+    let start = axis(scroll.offset());
+    let mut previous = start;
+    let mut delivered = 0.;
+    let mut stalled = 0;
+    let mut measured = 0;
+    let mut reverse = 0;
+    let distance = |t: f32| 600. * t * (2. - t);
+    let mut worst = Duration::ZERO;
+    for tick in 0..=hz + 6 {
+        cx.advance_clock(Duration::from_secs_f64(1. / hz as f64));
+        let begin = std::time::Instant::now();
+        cx.update_window(handle.into(), |_, w, cx| {
+            let mut send = |touch_phase, delta| {
+                w.dispatch_event(
+                    ScrollEvent {
+                        position: scroll.bounds().center(),
+                        delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+                        touch_phase,
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            };
+            if tick == 0 {
+                send(TouchPhase::Started, 0.);
+                send(TouchPhase::Ended, 0.);
+            } else {
+                let mut sample = (tick * 60 / hz).min(60);
+                if sample % 7 == 3 {
+                    sample -= 1;
+                }
+                let total = distance(sample as f32 / 60.).round();
+                if total != delivered {
+                    send(TouchPhase::Moved, delivered - total);
+                    delivered = total;
+                }
+            }
+            w.simulate_next_frame(cx);
+            w.draw(cx).clear(cx);
+            let visible = w.pixel_snap(axis(scroll.offset()));
+            if delivered > 0. && tick <= hz {
+                let t = tick as f32 / hz as f32;
+                if (distance(t) - distance(t - 1. / hz as f32)) * w.scale_factor() >= 1. {
+                    measured += 1;
+                    stalled += usize::from(visible == previous);
+                }
+            }
+            reverse += usize::from(visible > previous);
+            previous = visible;
+        })?;
+        worst = worst.max(begin.elapsed());
+        cx.run_until_parked();
+    }
+    let travel = f32::from(start - axis(scroll.offset()));
+    println!(
+        "{mode:?} coast {hz} Hz: {stalled}/{measured} stationary ticks, {reverse} reversals, {travel:.2} px, slowest draw {worst:.2?}"
+    );
+    anyhow::ensure!(
+        (travel - delivered).abs() < 0.02 && reverse == 0,
+        "Unexpected coast distance or direction"
+    );
+    anyhow::ensure!(
+        stalled <= 2,
+        "Too many repeated positions during deceleration"
     );
     Ok(())
 }
