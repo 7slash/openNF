@@ -2,10 +2,7 @@
 //! actually delivered by the OS over a short window of display ticks.
 use super::Pane;
 use gpui::{OngoingScroll, Pixels, Point, TouchPhase, px};
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 const BREAK: Duration = Duration::from_millis(80);
 
@@ -74,27 +71,31 @@ impl Gesture {
     }
 }
 
-// A 60 Hz stream can arrive in pairs or leave two or more refreshes
-// between packets on a fast display. Integrate a box filter over two source
-// intervals. Store at most one entry per display tick, never per input.
-const WINDOW: f64 = 1. / 30.;
+// Keep about two 60 Hz samples in reserve so a late pair can arrive
+// without stopping the view. Only OS-supplied distance can be displayed.
+const RESERVE: f64 = 0.035;
+// Near rest a quantized one-pixel step can arrive three source intervals
+// after its predecessor. Keep the estimate until that gap has passed.
+const QUIET: Duration = Duration::from_millis(60);
 
 pub(super) struct Coast {
     target: f64,
+    position: f64,
     pending: f64,
-    began: Instant,
+    speed: Option<f64>,
+    last_batch: Instant,
     tick: Instant,
-    recent: VecDeque<(Instant, f64, f64)>,
 }
 
 impl Coast {
     pub(super) fn new(shown: Pixels, now: Instant) -> Self {
         Self {
             target: shown.to_f64(),
+            position: shown.to_f64(),
             pending: 0.,
-            began: now,
+            speed: None,
+            last_batch: now,
             tick: now,
-            recent: VecDeque::with_capacity(6),
         }
     }
 
@@ -105,27 +106,45 @@ impl Coast {
     }
 
     pub(super) fn sample(&mut self, now: Instant) -> (Pixels, bool) {
-        let dt = now.saturating_duration_since(self.tick).as_secs_f64();
+        let frame = now.saturating_duration_since(self.tick);
         self.tick = now;
+        let since_batch = now.saturating_duration_since(self.last_batch);
+        if frame >= BREAK {
+            return (Pixels::from(self.target), true);
+        }
+        let dt = frame.as_secs_f64();
+        let remaining = self.target - self.position;
         if self.pending != 0. {
-            // Ease into the filter at finger lift to avoid a sudden pause.
-            // Center each batch in its display interval.
-            let age = now.saturating_duration_since(self.began).as_secs_f64();
-            let weight = (0.25 + age / 0.080).min(1.);
-            self.recent
-                .push_back((now, (dt / 2.).min(WINDOW), self.pending * weight));
+            let elapsed = since_batch.as_secs_f64();
+            self.speed = Some(match self.speed {
+                // Lift and the first packet can arrive together just before
+                // a tick. Until we have two batches, allow for a 60 Hz source
+                // without inflating the actual time used to move the view.
+                None => 0.60 * self.pending.abs() / elapsed.max(1. / 60.),
+                Some(_) if elapsed == 0. => return (Pixels::from(self.position), false),
+                Some(speed) => {
+                    let rate = self.pending.abs() / elapsed;
+                    // Measure incoming speed across *all* ticks since the last
+                    // delivery. Correct the reserve over time, never in one
+                    // frame. Both gains are per second, independent of refresh.
+                    let error = remaining.abs() - rate * (RESERVE + dt);
+                    let desired = rate + 16. * error;
+                    speed + (desired - speed) * (1. - (-40. * elapsed).exp())
+                }
+            });
+            self.last_batch = now;
             self.pending = 0.;
         }
-        let mut remaining = 0.;
-        self.recent.retain(|&(time, lead, distance)| {
-            let elapsed = now.saturating_duration_since(time).as_secs_f64() + lead;
-            let fraction = (1. - elapsed / WINDOW).max(0.);
-            remaining += fraction * distance;
-            fraction > 0.
-        });
-        (
-            Pixels::from(self.target - remaining),
-            self.recent.is_empty(),
-        )
+        // Between batches, keep moving at the last measured speed. Hitting
+        // the target briefly needn't reset the velocity for the next packet.
+        let step = self.speed.unwrap_or(0.).max(0.) * dt;
+        if step >= remaining.abs() {
+            self.position = self.target;
+        } else {
+            self.position += remaining.signum() * step;
+        }
+        let done =
+            self.position == self.target && now.saturating_duration_since(self.last_batch) >= QUIET;
+        (Pixels::from(self.position), done)
     }
 }

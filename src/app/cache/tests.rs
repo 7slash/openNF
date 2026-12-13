@@ -13,14 +13,45 @@ fn center_first_queue_is_bounded_and_replaced_each_frame() {
     let mut cache = Previews::default();
     cache.begin_frame();
     for i in (0..100).rev() {
-        cache.enqueue(key(i), i as u32);
-        cache.enqueue(key(i), i as u32);
+        cache.enqueue(key(i), Demand::Visible(i as u32));
+        cache.enqueue(key(i), Demand::Visible(i as u32));
     }
     assert_eq!(cache.pending.len(), QUEUE_LIMIT);
     for (i, (_, k)) in cache.pending.iter().enumerate() {
         assert!(*k == key(i));
     }
     cache.begin_frame();
+    assert!(cache.pending.is_empty());
+}
+
+#[test]
+fn visible_requests_replace_speculation_and_promote_an_existing_job() {
+    let mut cache = Previews::default();
+    cache.begin_frame();
+    for i in 0..QUEUE_LIMIT {
+        cache.enqueue(key(i), Demand::Ahead);
+    }
+    cache.enqueue(key(3), Demand::Visible(50));
+    cache.enqueue(key(3), Demand::Ahead);
+    cache.enqueue(key(20), Demand::Visible(1));
+    assert_eq!(cache.pending.len(), QUEUE_LIMIT);
+    assert!(cache.pending[0] == (Demand::Visible(1), key(20)));
+    assert!(cache.pending[1] == (Demand::Visible(50), key(3)));
+    assert!(cache.pending[2..].iter().all(|(_, k)| *k != key(3)));
+    assert!(
+        cache
+            .pending
+            .iter()
+            .all(|(_, k)| *k != key(QUEUE_LIMIT - 1))
+    );
+
+    cache.running.insert(key(99), (cache.frame, Demand::Ahead));
+    cache.enqueue(key(99), Demand::Visible(5));
+    cache.enqueue(key(99), Demand::Ahead);
+    assert!(cache.running[&key(99)] == (cache.frame, Demand::Visible(5)));
+    cache.begin_frame();
+    cache.enqueue(key(99), Demand::Ahead);
+    assert!(cache.running[&key(99)] == (cache.frame, Demand::Ahead));
     assert!(cache.pending.is_empty());
 }
 
@@ -118,13 +149,13 @@ fn stale_workers_yield_to_the_new_viewport_and_cache_errors(cx: &mut gpui::TestA
     cache.update(cx, |cache, cx| {
         cache.begin_frame();
         for i in 0..WORKERS {
-            cache.enqueue(path(&i.to_string()), i as u32);
+            cache.enqueue(path(&i.to_string()), Demand::Visible(i as u32));
         }
         let view = cx.entity_id();
         cache.pump(view, cx);
         assert_eq!(cache.running.len(), WORKERS);
         cache.begin_frame();
-        cache.enqueue(path("new"), 0);
+        cache.enqueue(path("new"), Demand::Visible(0));
         cache.pump(view, cx);
     });
     cx.run_until_parked();
@@ -133,6 +164,190 @@ fn stale_workers_yield_to_the_new_viewport_and_cache_errors(cx: &mut gpui::TestA
         assert!(cache.notified);
         assert_eq!(cache.ready[0].len(), 1);
         assert!(cache.ready[0][&path("new").path].image.is_none());
+    });
+}
+
+#[cfg(feature = "visual-test")]
+#[gpui::test]
+fn decoding_ahead_reserves_a_worker_and_does_not_trigger_a_redraw(cx: &mut gpui::TestAppContext) {
+    let fixture = Fixture::new();
+    let cache = cx.update(Previews::new);
+    cache.update(cx, |cache, cx| {
+        cache.begin_frame();
+        for i in 0..3 {
+            let path = fixture.0.join(format!("{i}.jpg"));
+            RgbImage::new(8, 8).save(&path).unwrap();
+            cache.enqueue(
+                Key {
+                    path: path.into(),
+                    level: 0,
+                },
+                Demand::Ahead,
+            );
+        }
+        cache.pump(cx.entity_id(), cx);
+        assert_eq!(cache.running.len(), 1);
+        assert_eq!(cache.pending.len(), 2);
+    });
+    cx.run_until_parked();
+    cache.read_with(cx, |cache, _| {
+        assert!(!cache.notified);
+        assert!(cache.pending.is_empty() && cache.running.is_empty());
+        assert_eq!(cache.ready[0].len(), 3);
+        assert!(
+            cache.ready[0]
+                .values()
+                .all(|e| e.image.is_some() && e.painted == 0)
+        );
+    });
+}
+
+#[cfg(feature = "visual-test")]
+#[gpui::test]
+fn browser_prepares_the_next_row_at_paint_size_in_both_directions(cx: &mut gpui::TestAppContext) {
+    use crate::app::{Cmd, Mode, tests::workspace};
+
+    let (home, view, cx) = workspace(cx);
+    let source = home.0.join("source");
+    let image = home.0.join("photo.jpg");
+    RgbImage::new(16, 8).save(&image).unwrap();
+    for i in 0..100 {
+        std::fs::copy(&image, source.join(format!("photo-{i}.jpg"))).unwrap();
+    }
+    view.update_in(cx, |s, w, cx| s.command(Cmd::Refresh, w, cx));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    for mode in [Mode::Grid, Mode::List, Mode::Details, Mode::Columns] {
+        view.update_in(cx, |s, w, cx| {
+            s.cache = Previews::new(cx);
+            s.command(Cmd::Mode(mode), w, cx);
+            s.set_viewport(gpui::point(px(0.), px(0.)));
+        });
+        cx.run_until_parked();
+        let (row_height, key) = view.read_with(cx, |s, cx| {
+            let bounds = s.scroll.0.borrow().last_item_size.unwrap();
+            let rows = s.results.len().div_ceil(s.columns);
+            let height = bounds.contents.height / rows as f32;
+            let next = (bounds.item.height / height).ceil() as usize * s.columns;
+            let path = s.index.items[s.results[next]].thumbnail.as_deref().unwrap();
+            let cache = s.cache.read(cx);
+            let level = cache
+                .ready
+                .iter()
+                .position(|entries| entries.contains_key(path))
+                .unwrap();
+            let entry = &cache.ready[level][path];
+            assert!(entry.image.is_some() && entry.painted == 0);
+            (
+                height,
+                Key {
+                    path: path.into(),
+                    level,
+                },
+            )
+        });
+        let scroll = |row: usize, cx: &mut gpui::VisualTestContext| {
+            view.update(cx, |s, cx| {
+                s.set_viewport(gpui::point(px(0.), -row_height * row));
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        scroll(2, cx);
+        view.read_with(cx, |s, cx| {
+            let cache = s.cache.read(cx);
+            assert_eq!(cache.ready[key.level][&key.path].painted, cache.frame);
+        });
+        let middle = view.read_with(cx, |s, _| 60 / s.columns);
+        scroll(middle + 1, cx);
+        scroll(middle, cx);
+        view.read_with(cx, |s, cx| {
+            let cache = s.cache.read(cx);
+            let pos = middle * s.columns - 1;
+            let path = s.index.items[s.results[pos]].thumbnail.as_deref().unwrap();
+            let entry = &cache.ready[key.level][path];
+            assert!(entry.image.is_some() && entry.painted == 0);
+        });
+    }
+
+    view.update_in(cx, |s, w, cx| {
+        s.cache = Previews::new(cx);
+        s.command(Cmd::Mode(Mode::Gallery), w, cx);
+        s.set_viewport(gpui::point(px(0.), px(0.)));
+    });
+    cx.run_until_parked();
+    let (path, level) = view.read_with(cx, |s, cx| {
+        let next = (f32::from(s.viewport().bounds().size.width) / 92.).ceil() as usize;
+        let path = s.index.items[s.results[next]].thumbnail.clone().unwrap();
+        let cache = s.cache.read(cx);
+        let level = cache
+            .ready
+            .iter()
+            .position(|set| set.contains_key(path.as_path()))
+            .unwrap();
+        assert_eq!(cache.ready[level][path.as_path()].painted, 0);
+        (path, level)
+    });
+    view.update(cx, |s, cx| {
+        s.set_viewport(gpui::point(px(-200.), px(0.)));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |s, cx| {
+        let cache = s.cache.read(cx);
+        assert_eq!(cache.ready[level][path.as_path()].painted, cache.frame);
+    });
+}
+
+#[cfg(feature = "visual-test")]
+#[gpui::test]
+fn a_wide_row_uses_only_spare_uploads_and_never_requests_a_frame(cx: &mut gpui::TestAppContext) {
+    use gpui::ParentElement;
+    const N: usize = UPLOAD_LIMIT * 2;
+
+    struct Grid(Entity<Previews>);
+    impl gpui::Render for Grid {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.0.update(cx, |cache, _| {
+                cache.begin_frame();
+                cache.next_row.extend((1..N).map(key));
+            });
+            gpui::div()
+                .size(px(16.))
+                .child(thumbnail(&self.0, "0.jpg".into(), "image", 12., 0xffffff))
+                .child(grid_uploads(self.0.clone()))
+        }
+    }
+
+    let cache = cx.update(Previews::new);
+    cache.update(cx, |cache, _| {
+        for i in 0..N {
+            cache.ready[0].insert(key(i).path, image_entry(16));
+        }
+    });
+    let (_, cx) = cx.add_window_view(|_, _| Grid(cache.clone()));
+    cx.update(|w, cx| {
+        // Reset the frame markers after any initial platform draws.
+        cache.update(cx, |cache, _| {
+            for entry in cache.ready[0].values_mut() {
+                entry.painted = 0;
+            }
+        });
+        w.refresh();
+        w.draw(cx).clear(cx);
+        {
+            let cache = cache.read(cx);
+            assert_eq!(cache.uploads.count, UPLOAD_LIMIT);
+            for i in 0..N {
+                let entry = &cache.ready[0][&key(i).path];
+                assert_eq!(entry.painted == cache.frame, i < UPLOAD_LIMIT);
+                if i < UPLOAD_LIMIT {
+                    assert!(w.has_image_atlas_entry(entry.image.as_ref().unwrap()));
+                }
+            }
+        }
+        assert_eq!(w.simulate_next_frame(cx), 0);
     });
 }
 

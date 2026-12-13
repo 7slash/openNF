@@ -1,13 +1,14 @@
 //! Demand-driven thumbnail decoding for a single workspace.
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, EntityId, IntoElement, ObjectFit, Pixels, Priority,
-    RenderImage, Styled, Window, canvas, px, rgb, size,
+    App, AppContext, Bounds, ContentMask, Context, Entity, EntityId, IntoElement, ObjectFit,
+    Pixels, Priority, RenderImage, Styled, Window, canvas, px, rgb, size,
 };
 use image::{Frame, ImageFormat, ImageReader, Limits};
 use std::{
     collections::HashMap,
     fs::File,
     io::BufReader,
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -17,8 +18,24 @@ use std::{
 const EDGES: [u32; 8] = [48, 96, 176, 256, 320, 416, 512, 640];
 const WORKERS: usize = 2;
 const QUEUE_LIMIT: usize = 12;
+pub(super) const UPLOAD_LIMIT: usize = 6;
 const CACHE_LIMIT: usize = 384;
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
+const AHEAD_BYTES: usize = 8 * 1024 * 1024;
+
+fn level_for(edge: Pixels, scale: f32) -> usize {
+    let physical = f32::from(edge) * scale;
+    EDGES
+        .partition_point(|&n| (n as f32) < physical)
+        .min(EDGES.len() - 1)
+}
+
+// A visible request always displaces speculation, even for the same key.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Demand {
+    Visible(u32), // Distance from the viewport center.
+    Ahead,
+}
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
@@ -49,7 +66,7 @@ impl Uploads {
         if entry.painted == 0 || entry.painted + 1 < frame {
             let bytes = image_bytes(image);
             // A single full-size gallery image may exceed the byte budget.
-            if self.count >= 6 || (self.count > 0 && self.bytes + bytes > 1024 * 1024) {
+            if self.count >= UPLOAD_LIMIT || (self.count > 0 && self.bytes + bytes > 1024 * 1024) {
                 self.deferred = true;
                 return None;
             }
@@ -66,16 +83,29 @@ pub(super) struct Previews {
     frame: u64,
     ready: [HashMap<Arc<Path>, Entry>; EDGES.len()],
     bytes: usize,
-    pending: Vec<(u32, Key)>,
-    running: HashMap<Key, u64>,
+    pending: Vec<(Demand, Key)>,
+    running: HashMap<Key, (u64, Demand)>,
+    previous_offset: Pixels,
+    backwards: bool,
     notified: bool,
     uploads: Uploads,
+    next_row: Vec<Key>,
+    #[cfg(all(feature = "visual-test", target_os = "macos"))]
+    unresolved: usize,
+    #[cfg(all(feature = "visual-test", target_os = "macos"))]
+    started: usize,
 }
 
 impl Previews {
+    #[cfg(all(feature = "visual-test", target_os = "macos"))]
+    pub(super) fn stats(&self) -> (usize, usize) {
+        (self.unresolved, self.started)
+    }
+
     pub(super) fn begin_frame(&mut self) {
         self.frame += 1;
         self.pending.clear();
+        self.next_row.clear();
         self.notified = false;
         self.uploads = Uploads::default();
     }
@@ -85,7 +115,9 @@ impl Previews {
         cx.observe_release(&entity, |cache, cx| {
             for level in &mut cache.ready {
                 for (_, entry) in level.drain() {
-                    if let Some(image) = entry.image {
+                    if entry.painted != 0
+                        && let Some(image) = entry.image
+                    {
                         cx.drop_image(image, None);
                     }
                 }
@@ -102,60 +134,168 @@ impl Previews {
         w: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
-        let edge = f32::from(bounds.size.width.max(bounds.size.height)) * w.scale_factor();
-        let level = EDGES
-            .partition_point(|&n| (n as f32) < edge)
-            .min(EDGES.len() - 1);
+        let level = level_for(bounds.size.width.max(bounds.size.height), w.scale_factor());
         if let Some(entry) = self.ready[level].get_mut(path) {
             let deferred = self.uploads.deferred;
             let result = self.uploads.admit(entry, self.frame);
+            #[cfg(all(feature = "visual-test", target_os = "macos"))]
+            if result.is_none() && entry.image.is_some() {
+                self.unresolved += 1;
+            }
             if !deferred && self.uploads.deferred {
                 w.request_animation_frame();
             }
             return result;
         }
 
-        let key = Key {
-            path: path.into(),
-            level,
-        };
-        if let Some(seen) = self.running.get_mut(&key) {
-            *seen = self.frame;
-            return None;
+        #[cfg(all(feature = "visual-test", target_os = "macos"))]
+        {
+            self.unresolved += 1;
         }
+        let distance = f32::from(bounds.center().y - w.viewport_size().height / 2.).abs();
+        self.request(path, level, Demand::Visible(distance as u32), w, cx);
+        None
+    }
 
-        // Collect actual painted rows before starting work. Measurements and
-        // clipped rows never enter the queue. Prefer the center on a large jump.
-        if self.pending.is_empty() {
+    pub(super) fn look_ahead<'a>(
+        &mut self,
+        (visible, columns): (Range<usize>, usize),
+        offset: Pixels,
+        edge: Pixels,
+        path_at: impl Fn(usize) -> Option<&'a Path>,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if offset != self.previous_offset {
+            self.backwards = offset < px(0.) && offset > self.previous_offset;
+            self.previous_offset = offset;
+        }
+        let level = level_for(w.pixel_snap(edge), w.scale_factor());
+        // Include the edge row of a grid. Its labels or padding can enter
+        // the viewport before the images, especially on a direction change.
+        // Visible paints promote requests and take first claim on uploads.
+        let edge_row = if columns > 1 { columns } else { 0 };
+        let count = columns
+            .max(QUEUE_LIMIT)
+            .min(AHEAD_BYTES / (4 * (EDGES[level] as usize).pow(2)));
+        for n in 0..edge_row + count {
+            let i = if self.backwards {
+                let Some(i) = (visible.start + edge_row).checked_sub(n + 1) else {
+                    break;
+                };
+                i
+            } else {
+                visible.end.saturating_sub(edge_row) + n
+            };
+            let Some(path) = path_at(i) else { continue };
+            if let Some((path, entry)) = self.ready[level].get_key_value(path) {
+                if columns > UPLOAD_LIMIT && n < edge_row + columns && entry.image.is_some() {
+                    self.next_row.push(Key {
+                        path: path.clone(),
+                        level,
+                    });
+                }
+            } else {
+                self.request(path, level, Demand::Ahead, w, cx);
+            }
+        }
+    }
+
+    // GPUI 0.3 admits a texture in paint_image before clipping the sprite.
+    // Use a fully clipped pass after visible content, sharing its upload
+    // budget. Never schedule another frame just to prepare the next row.
+    fn warm_row(&mut self, w: &mut Window) {
+        if self.next_row.is_empty() || self.uploads.deferred {
+            return;
+        }
+        let bounds = Bounds::new(Default::default(), size(px(1.), px(1.)));
+        w.with_content_mask(Some(ContentMask::default()), |w| {
+            for key in &self.next_row {
+                let Some(entry) = self.ready[key.level].get_mut(&key.path) else {
+                    continue;
+                };
+                if entry.painted == self.frame {
+                    continue;
+                }
+                let Some(image) = self.uploads.admit(entry, self.frame) else {
+                    break;
+                };
+                if w.paint_image(bounds, bounds, Default::default(), image, 0, false)
+                    .is_err()
+                {
+                    entry.painted = 0;
+                }
+            }
+        });
+    }
+
+    fn request(
+        &mut self,
+        path: &Path,
+        level: usize,
+        demand: Demand,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_empty = self.pending.is_empty();
+        self.enqueue(
+            Key {
+                path: path.into(),
+                level,
+            },
+            demand,
+        );
+        // Wait for all paints before choosing work. The visible thumbnails can
+        // promote or displace any requests made while laying out the view.
+        if was_empty && !self.pending.is_empty() {
             let this = cx.weak_entity();
             let view = w.current_view();
             cx.defer(move |cx| {
                 let _ = this.update(cx, |cache, cx| cache.pump(view, cx));
             });
         }
-        let distance = f32::from(bounds.center().y - w.viewport_size().height / 2.).abs();
-        self.enqueue(key, distance as u32);
-        None
     }
 
-    fn enqueue(&mut self, key: Key, distance: u32) {
-        if self.pending.iter().any(|(_, k)| *k == key) {
+    fn enqueue(&mut self, key: Key, demand: Demand) {
+        if let Some((frame, requested)) = self.running.get_mut(&key) {
+            if *frame != self.frame || demand < *requested {
+                *frame = self.frame;
+                *requested = demand;
+            }
             return;
         }
-        let i = self.pending.partition_point(|&(d, _)| d <= distance);
+        if let Some(i) = self.pending.iter().position(|(_, k)| *k == key) {
+            if self.pending[i].0 <= demand {
+                return;
+            }
+            self.pending.remove(i);
+        }
+        let i = self.pending.partition_point(|&(d, _)| d <= demand);
         if i < QUEUE_LIMIT {
-            self.pending.insert(i, (distance, key));
+            self.pending.insert(i, (demand, key));
             self.pending.truncate(QUEUE_LIMIT);
         }
     }
 
     fn pump(&mut self, view: EntityId, cx: &mut Context<Self>) {
         while self.running.len() < WORKERS && !self.pending.is_empty() {
-            let (_, key) = self.pending.remove(0);
-            self.running.insert(key.clone(), self.frame);
+            // Leave a worker available when a new viewport needs a visible image.
+            if self.pending[0].0 == Demand::Ahead && !self.running.is_empty() {
+                break;
+            }
+            let (demand, key) = self.pending.remove(0);
+            self.running.insert(key.clone(), (self.frame, demand));
+            #[cfg(all(feature = "visual-test", target_os = "macos"))]
+            {
+                self.started += 1;
+            }
+            let priority = match demand {
+                Demand::Visible(_) => Priority::High,
+                Demand::Ahead => Priority::Low,
+            };
             let job = cx
                 .background_executor()
-                .spawn_with_priority(Priority::High, async move {
+                .spawn_with_priority(priority, async move {
                     let image = decode(&key).ok();
                     (key, image)
                 });
@@ -164,9 +304,11 @@ impl Previews {
                 let _ = this.update(cx, |cache, cx| {
                     // Even if every worker was busy with an old viewport, always
                     // give the newest requests a chance when a slot opens up.
-                    if cache.running.remove(&key) == Some(cache.frame) {
+                    if let Some((frame, demand)) = cache.running.remove(&key)
+                        && frame == cache.frame
+                    {
                         cache.remember(key, image, cx);
-                        if !cache.notified {
+                        if demand != Demand::Ahead && !cache.notified {
                             cache.notified = true;
                             App::notify(cx, view);
                         }
@@ -206,7 +348,9 @@ impl Previews {
             let entry = self.ready[level].remove(&path.clone()).unwrap();
             if let Some(image) = entry.image {
                 self.bytes -= image_bytes(&image);
-                cx.drop_image(image, None);
+                if entry.painted != 0 {
+                    cx.drop_image(image, None);
+                }
             }
         }
     }
@@ -238,6 +382,14 @@ fn decode(key: &Key) -> anyhow::Result<Arc<RenderImage>> {
         pixel.0.swap(0, 2);
     }
     Ok(Arc::new(RenderImage::new([Frame::new(pixels)])))
+}
+
+pub(super) fn grid_uploads(cache: Entity<Previews>) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |_, _, w, cx| cache.update(cx, |cache, _| cache.warm_row(w)),
+    )
+    .absolute()
 }
 
 pub(super) fn paint(

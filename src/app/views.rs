@@ -58,6 +58,46 @@ fn headers(width: f32) -> Vec<(Sort, f32)> {
     fields
 }
 
+const LIST_ICON: f32 = 23.;
+const COLUMN_ICON: f32 = 20.;
+fn detail_width(compact: bool) -> f32 {
+    if compact { 66. } else { 82. }
+}
+
+// GPUI also invokes the row builder to measure item 0. The decoration gets
+// only the actual viewport, including any deferred keyboard jumps.
+struct BrowserDecoration {
+    workspace: WeakEntity<Workspace>,
+    edge: Pixels,
+}
+
+impl UniformListDecoration for BrowserDecoration {
+    fn compute(
+        &self,
+        range: std::ops::Range<usize>,
+        bounds: Bounds<Pixels>,
+        offset: Point<Pixels>,
+        item_height: Pixels,
+        count: usize,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let _ = self.workspace.update(cx, |s, cx| {
+            let visible = range.start * s.columns..range.end * s.columns;
+            s.prepare_previews(visible, offset.y, self.edge, w, cx);
+        });
+        scrollbar::Bar(self.workspace.clone()).compute(
+            range,
+            bounds,
+            offset,
+            item_height,
+            count,
+            w,
+            cx,
+        )
+    }
+}
+
 // A column's child order depends only on its parent, current results and sort.
 // Discard it when the query changes, never on a scroll or image completion.
 pub(super) struct ChildColumn {
@@ -67,6 +107,23 @@ pub(super) struct ChildColumn {
 }
 
 impl Workspace {
+    fn prepare_previews(
+        &self,
+        visible: std::ops::Range<usize>,
+        offset: Pixels,
+        edge: Pixels,
+        w: &Window,
+        cx: &mut App,
+    ) {
+        let path_at = |i: usize| {
+            let row = *self.results.get(i)?;
+            self.index.items[row].thumbnail.as_deref()
+        };
+        self.cache.update(cx, |cache, cx| {
+            cache.look_ahead((visible, self.columns), offset, edge, path_at, w, cx)
+        });
+    }
+
     fn prepare_children(&mut self, cx: &mut Cx) {
         let Some(item) = self.current().filter(|i| self.index.container(i)) else {
             self.child_column = None;
@@ -167,7 +224,7 @@ impl Workspace {
             body = body
                 .child(
                     div()
-                        .w(px(if self.compact { 66. } else { 82. }))
+                        .w(px(detail_width(self.compact)))
                         .h(px(if self.compact { 54. } else { 66. }))
                         .rounded(px(4.))
                         .bg(rgb(0x121317))
@@ -204,7 +261,7 @@ impl Workspace {
                     Sort::Name => field
                         .child(
                             div()
-                                .size(px(23.))
+                                .size(px(LIST_ICON))
                                 .overflow_hidden()
                                 .flex_none()
                                 .rounded(px(3.))
@@ -269,7 +326,7 @@ impl Workspace {
                             .hover(move |e| e.bg(rgb(if selected { ACTIVE } else { BAR })))
                             .child(
                                 div()
-                                    .size(px(20.))
+                                    .size(px(COLUMN_ICON))
                                     .flex_none()
                                     .child(preview(&s.cache, item, 16.)),
                             )
@@ -286,7 +343,10 @@ impl Workspace {
                     .collect::<Vec<_>>()
             }),
         )
-        .with_decoration(scrollbar::Bar(cx.weak_entity()))
+        .with_decoration(BrowserDecoration {
+            workspace: cx.weak_entity(),
+            edge: px(COLUMN_ICON),
+        })
         .h_full()
         .w(relative(0.48));
         let primary = self.motion.primary(primary, &self.scroll);
@@ -331,7 +391,7 @@ impl Workspace {
                                     .hover(|e| e.bg(rgb(BAR)))
                                     .child(
                                         div()
-                                            .size(px(20.))
+                                            .size(px(COLUMN_ICON))
                                             .flex_none()
                                             .child(preview(&s.cache, i, 16.)),
                                     )
@@ -396,10 +456,11 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn gallery(&mut self, width: f32, cx: &Cx) -> AnyElement {
+    fn gallery(&mut self, width: f32, w: &Window, cx: &mut Cx) -> AnyElement {
         // Position only the visible thumbnails inside a full-width scroll track.
         // Moving the strip does not change the preview or the selection.
         const STEP: f32 = 92.;
+        const THUMB_WIDTH: f32 = 86.;
         let total = STEP * self.results.len() as f32 + 24.;
         let inset = 15. + (width - total).max(0.) / 2.;
         let limit = (total - width).max(0.);
@@ -412,6 +473,11 @@ impl Workspace {
                 .clamp(0., limit);
         }
         self.filmstrip.set_offset(point(px(-left), px(0.)));
+        // The strip builds an extra item at either edge. Use the actual
+        // visible interval to avoid skipping those neighbors during prefetch.
+        let visible = ((left - inset) / STEP).floor() as usize
+            ..((left + width - inset) / STEP).ceil() as usize;
+        self.prepare_previews(visible, px(-left), px(THUMB_WIDTH - 4.), w, cx);
         let start = ((left / STEP).floor() as usize).saturating_sub(1);
         let end = (((left + width) / STEP).ceil() as usize + 1).min(self.results.len());
         let mut track = div()
@@ -428,7 +494,7 @@ impl Workspace {
                     .top(px(14.))
                     .left(px(inset + STEP * pos as f32))
                     .h(px(66.))
-                    .w(px(86.))
+                    .w(px(THUMB_WIDTH))
                     .rounded(px(5.))
                     .border_2()
                     .border_color(rgb(if self.is_selected(pos) { ACCENT } else { LINE }))
@@ -501,7 +567,7 @@ impl Workspace {
         self.motion.gallery(panel, &self.filmstrip)
     }
 
-    pub(super) fn content(&mut self, width: f32, cx: &mut Cx) -> AnyElement {
+    pub(super) fn content(&mut self, width: f32, w: &Window, cx: &mut Cx) -> AnyElement {
         let columns = if self.mode == Mode::Grid {
             ((width - 20.) / (118. + self.zoom as f32 * 29.))
                 .floor()
@@ -515,7 +581,7 @@ impl Workspace {
         }
         match self.mode {
             Mode::Columns => self.columns(cx),
-            Mode::Gallery => self.gallery(width, cx),
+            Mode::Gallery => self.gallery(width, w, cx),
             Mode::Grid => {
                 let tile_width = ((width - 20.) / columns as f32).floor() - 6.;
                 let height = (tile_width * 0.71).floor();
@@ -542,7 +608,11 @@ impl Workspace {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .with_decoration(scrollbar::Bar(cx.weak_entity()));
+                .with_decoration(BrowserDecoration {
+                    workspace: cx.weak_entity(),
+                    // Tile padding (4) and preview inset (2) on each side.
+                    edge: px(tile_width - 12.),
+                });
                 self.motion.primary(list, &self.scroll)
             }
             Mode::List | Mode::Details => {
@@ -597,7 +667,14 @@ impl Workspace {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .with_decoration(scrollbar::Bar(cx.weak_entity()));
+                .with_decoration(BrowserDecoration {
+                    workspace: cx.weak_entity(),
+                    edge: px(if detail {
+                        detail_width(self.compact)
+                    } else {
+                        LIST_ICON
+                    }),
+                });
                 base.child(self.motion.primary(list, &self.scroll))
                     .into_any_element()
             }

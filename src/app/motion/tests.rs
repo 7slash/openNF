@@ -101,9 +101,11 @@ fn tiny_coast_samples_survive_rounding_and_stay_in_bounds() {
         assert!(shown <= previous && shown >= px(-1_000_004.5));
         previous = shown;
     }
+    let end = px(-1_000_004.5);
+    assert_eq!(coast.sample(start + Duration::from_millis(1040)).0, end);
     assert_eq!(
-        coast.sample(start + Duration::from_millis(1040)),
-        (px(-1_000_004.5), true)
+        coast.sample(start + Duration::from_millis(1060)),
+        (end, true)
     );
     let mut coast = Coast::new(px(-450.), start);
     coast.push(px(-200.), px(500.));
@@ -111,6 +113,112 @@ fn tiny_coast_samples_survive_rounding_and_stay_in_bounds() {
         coast.sample(start + Duration::from_millis(100)),
         (px(-500.), true)
     );
+}
+
+#[test]
+fn coalesced_fling_keeps_its_pace_and_lands_on_the_delivered_pixel() {
+    let start = Instant::now();
+    for source in [60, 120] {
+        for refresh in [60, 120, 144, 0] {
+            let mut coast = Coast::new(px(-2000.), start);
+            let (mut time, mut sent, mut shown, mut speed) = (0., 0., 0., 0.);
+            let mut done = false;
+            while time < 1.12 {
+                let hz = match refresh {
+                    0 if time < 0.25 => 120,
+                    0 if time < 0.50 => 80,
+                    0 if time < 0.75 => 60,
+                    0 => 120,
+                    hz => hz,
+                };
+                let dt = 1. / hz as f64;
+                time += dt;
+                // A quick flick, with occasional pairs delivered together.
+                let mut n = ((time * source as f64 + 1e-7) as i32).min(source);
+                if n % 7 == 3 {
+                    n -= 1;
+                }
+                let t = n as f64 / source as f64;
+                let total = (1600. * (1. - (-4. * t).exp()) / (1. - (-4.0_f64).exp())).round();
+                if total != sent {
+                    coast.push(Pixels::from(total - sent), px(3000.));
+                    sent = total;
+                }
+                let (offset, finished) = coast.sample(start + Duration::from_secs_f64(time));
+                let next = offset.to_f64() + 2000.;
+                let rate = (next - shown) / dt;
+                assert!(shown <= next && next <= sent && sent - next < 220.);
+                if sent > 0. && time <= 0.1 {
+                    assert!(rate > 0., "stalled at lift, {source}/{refresh} Hz");
+                }
+                if (0.1..1.).contains(&time) {
+                    // Bound abrupt changes in either direction. A repeated
+                    // pixel check alone misses a hitch while still moving.
+                    assert!(
+                        rate - speed < 160. && speed * 0.80 - rate < 60.,
+                        "{source}/{refresh} Hz at {time:.3}s: {speed:.1} to {rate:.1}"
+                    );
+                }
+                (shown, speed) = (next, rate);
+                if finished {
+                    done = true;
+                    break;
+                }
+            }
+            assert!(done);
+            assert_eq!(shown, 1600.);
+        }
+    }
+}
+
+#[test]
+fn lift_just_before_a_refresh_does_not_spend_the_first_packet_too_early() {
+    let start = Instant::now();
+    for delay in [0., 0.001, 0.008] {
+        let mut coast = Coast::new(px(0.), start);
+        let mut last = px(0.);
+        for tick in 0..=6 {
+            // 60 Hz source on a 120 Hz display. The third source sample
+            // arrives with the fourth, leaving three intervening ticks.
+            match tick {
+                0 => coast.push(px(-20.), px(500.)),
+                2 => coast.push(px(-19.), px(500.)),
+                6 => coast.push(px(-36.), px(500.)),
+                _ => {}
+            }
+            let time = delay + tick as f64 / 120.;
+            let (shown, finished) = coast.sample(start + Duration::from_secs_f64(time));
+            assert!(!finished);
+            if time > 0. {
+                assert!(shown < last, "paused on tick {tick} after {delay}s");
+            }
+            last = shown;
+        }
+    }
+}
+
+#[test]
+fn a_late_last_pixel_does_not_restart_momentum() {
+    let start = Instant::now();
+    let mut coast = Coast::new(px(0.), start);
+    let mut shown = px(0.);
+    for tick in 1..=24 {
+        // 120 Hz display, two single pixels 50 ms apart.
+        if tick == 2 || tick == 8 {
+            coast.push(px(-1.), px(500.));
+        }
+        let (next, done) = coast.sample(start + Duration::from_secs_f64(tick as f64 / 120.));
+        assert!(next <= shown && shown - next < px(0.45));
+        if tick == 8 {
+            assert!(next < shown);
+        }
+        if done {
+            assert_eq!(next, px(-2.));
+            return;
+        }
+        shown = next;
+    }
+    panic!("coast did not finish");
 }
 
 #[cfg(feature = "visual-test")]

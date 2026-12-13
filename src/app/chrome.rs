@@ -570,7 +570,7 @@ impl Render for Workspace {
         let content = if self.results.is_empty() {
             self.empty(cx).into_any_element()
         } else {
-            self.content(workspace, cx)
+            self.content(workspace, w, cx)
         };
         let filters = self.filter_strip(workspace, cx);
         let main = col()
@@ -683,6 +683,10 @@ impl Render for Workspace {
                             )),
                     )
                 },
+            )
+            .when(
+                self.mode == Mode::Grid && self.columns > cache::UPLOAD_LIMIT,
+                |el| el.child(cache::grid_uploads(self.cache.clone())),
             )
     }
 }

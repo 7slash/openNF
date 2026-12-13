@@ -311,11 +311,17 @@ impl Motion {
         {
             state.active = None;
         }
-        if delta == px(0.) || !f32::from(delta).is_finite() {
+        // Use the lift as the time origin for the first momentum batch.
+        // This also measures display ticks before the first packet arrives.
+        let lift = event.touch_phase == TouchPhase::Ended && delta == px(0.);
+        if (delta == px(0.) && !lift) || !f32::from(delta).is_finite() {
             return;
         }
         let shown = surface.offset();
-        if coast && event.source == ScrollSource::Pointer && !state.disabled && !cx.reduce_motion()
+        if (coast || lift)
+            && event.source == ScrollSource::Pointer
+            && !state.disabled
+            && !cx.reduce_motion()
         {
             let mut filter = match state.active.take() {
                 Some(Animation {
