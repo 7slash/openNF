@@ -84,6 +84,35 @@ fn offline_annotations_and_removal_are_local() -> Result<()> {
 }
 
 #[test]
+fn padded_exif_in_existing_catalogs_is_clean_offline_and_on_refresh() -> Result<()> {
+    let f = Fixture::new()?;
+    image::RgbImage::new(12, 7).save(f.root.join("shot.jpg"))?;
+    f.scan()?;
+    let photo = f.library.items()?.pop().unwrap();
+    f.library.annotate(photo.id, 4, true, "trip", "keep")?;
+    let db = f.library.connect()?;
+    let legacy = "Dimensions: 12 × 7\nLens: NIKKOR\", \"\", \"\",\nISO: 100\nArtist: , \"\", \"\",";
+    db.execute("UPDATE items SET details=?", [legacy])?;
+    let expected = "Dimensions: 12 × 7\nLens: NIKKOR\nISO: 100";
+
+    let detached = f.home.join("disconnected");
+    fs::rename(&f.root, &detached)?;
+    let reopened = Library::open(&f.home.join("data"))?;
+    assert_eq!(reopened.items()?[0].details, expected);
+
+    fs::rename(detached, &f.root)?;
+    f.scan()?;
+    let refreshed = f.library.items()?.pop().unwrap();
+    assert_eq!(refreshed.thumbnail, photo.thumbnail);
+    assert_eq!(refreshed.note, "keep");
+    assert_eq!(
+        db.query_row("SELECT details FROM items", [], |r| r.get::<_, String>(0))?,
+        expected
+    );
+    Ok(())
+}
+
+#[test]
 fn rescan_merges_concurrent_edits_and_rejects_stale_ids() -> Result<()> {
     let f = Fixture::new()?;
     fs::write(f.root.join("kept"), b"first")?;

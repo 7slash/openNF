@@ -1,6 +1,6 @@
-use super::{Details, prefix};
+use super::{Details, Kind, prefix};
 use anyhow::{Result, ensure};
-use exif::{Exif, In, Tag};
+use exif::{Exif, In, Tag, Value};
 use image::{
     DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, codecs::jpeg::JpegEncoder,
     metadata::Orientation,
@@ -89,10 +89,69 @@ fn camera_fields(exif: &Exif, details: &mut Details) {
         ("Artist", Tag::Artist),
     ] {
         if let Some(field) = exif.get_field(tag, In::PRIMARY) {
-            let value = field.display_value().with_unit(exif).to_string();
-            details.field(name, value.trim_matches('"'));
+            let value = match &field.value {
+                Value::Ascii(parts) => camera_text(tag, parts),
+                _ => field.display_value().with_unit(exif).to_string(),
+            };
+            details.field(name, &value);
         }
     }
+}
+
+fn camera_text(tag: Tag, parts: &[Vec<u8>]) -> String {
+    if tag == Tag::DateTimeOriginal
+        && let Some(first) = parts.first()
+    {
+        match exif::DateTime::from_ascii(first) {
+            Ok(date) => return date.to_string(),
+            Err(exif::Error::BlankValue(_)) => return String::new(),
+            Err(_) => {} // Preserve nonstandard timestamps as plain text.
+        }
+    }
+    // Each NUL in a fixed-width field separates another string, often empty.
+    parts
+        .iter()
+        .map(|part| part.trim_ascii())
+        .filter(|part| !part.is_empty())
+        .take(Details::FIELD_LIMIT)
+        .map(String::from_utf8_lossy)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Older catalogs stored the quoted EXIF list with its outer quotes trimmed.
+/// For example, a padded lens became `Lens: Glass", "",` and a blank artist `Artist: , "",`.
+/// Repair those rows even when the original photo is offline.
+pub(crate) fn clean_cached_exif(path: &Path, details: String) -> String {
+    if !details.contains(',') || Kind::for_path(path) != Kind::Image {
+        return details;
+    }
+    let mut clean = Details::default();
+    for line in details.lines() {
+        if let Some((name @ ("Camera" | "Make" | "Lens" | "Captured" | "Artist"), value)) =
+            line.split_once(": ")
+        {
+            // The old ASCII formatter could hit the field limit mid-quote.
+            let candidate = if value.len() == Details::FIELD_LIMIT {
+                value.trim_end_matches('"').trim_end()
+            } else {
+                value
+            };
+            let unpadded = candidate.trim_end_matches(" \"\",");
+            if unpadded == "," {
+                continue;
+            }
+            // A lone closing quote and comma can also end a real quoted name.
+            if let Some(text) = unpadded.strip_suffix("\",")
+                && (unpadded != value || !text.contains('"'))
+            {
+                clean.field(name, text);
+                continue;
+            }
+        }
+        clean.0.push(line.to_owned());
+    }
+    clean.0.join("\n")
 }
 
 fn oriented_dimensions(details: &mut Details, w: u32, h: u32, orientation: Orientation) {

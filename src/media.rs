@@ -134,10 +134,12 @@ pub fn inspect(path: &Path, thumbnail_target: &Path) -> String {
 struct Details(Vec<String>);
 
 impl Details {
+    const FIELD_LIMIT: usize = 256;
+
     fn field(&mut self, name: &str, value: &str) {
         let text: String = value
             .chars()
-            .take(256)
+            .take(Self::FIELD_LIMIT)
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
         let text = text.trim();
@@ -215,3 +217,4 @@ fn audio(path: &Path, target: &Path, details: &mut Details) -> anyhow::Result<()
 }
 
 pub(crate) use documents::open_zip;
+pub(crate) use photo::clean_cached_exif;

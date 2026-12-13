@@ -76,22 +76,76 @@ fn generates_bounded_offline_preview_without_overwriting_files() {
 
 #[test]
 fn reads_exif_and_rotates_preview() {
+    use exif::{Field, In, Tag, Value, experimental::Writer};
+    use image::ImageEncoder;
+
     let scratch = Scratch::new();
+    // Fixed-width fields can have many NULs after the text or be entirely blank.
+    let mut lens = b"NIKKOR Z 24-70mm f/4 S".to_vec();
+    lens.resize(64, 0);
+    let fields = [
+        (Tag::Model, Value::Ascii(vec![b"Cam".to_vec()])),
+        (
+            Tag::Make,
+            Value::Ascii(vec![
+                b" Studio ".to_vec(),
+                b" ".to_vec(),
+                b"\"ABC\"".to_vec(),
+            ]),
+        ),
+        (Tag::Orientation, Value::Short(vec![6])),
+        (Tag::LensModel, Value::Ascii(vec![lens])),
+        (Tag::Artist, Value::Ascii(vec![vec![0; 36]])),
+        (
+            Tag::DateTimeOriginal,
+            Value::Ascii(vec![b"2026:07:14 13:19:03".to_vec()]),
+        ),
+        (Tag::FocalLength, Value::Rational(vec![(24, 1).into()])),
+    ]
+    .map(|(tag, value)| Field {
+        tag,
+        ifd_num: In::PRIMARY,
+        value,
+    });
+    let mut writer = Writer::new();
+    for field in &fields {
+        writer.push_field(field);
+    }
+    let mut exif = std::io::Cursor::new(Vec::new());
+    writer.write(&mut exif, true).unwrap();
     let mut jpeg = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
-        .encode_image(&image::RgbImage::new(15, 10))
-        .unwrap();
-    // Little-endian TIFF IFD with Model = "Cam" and Orientation = 6.
-    let exif = b"Exif\0\0II*\0\x08\0\0\0\x02\0\x10\x01\x02\0\x04\0\0\0Cam\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
-    let mut file = vec![0xff, 0xd8, 0xff, 0xe1];
-    file.extend(((exif.len() + 2) as u16).to_be_bytes());
-    file.extend(exif);
-    file.extend(&jpeg[2..]);
-    let path = scratch.write("shot.JPG", file);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut jpeg);
+    encoder.set_exif_metadata(exif.into_inner()).unwrap();
+    encoder.encode_image(&image::RgbImage::new(15, 10)).unwrap();
+    let path = scratch.write("shot.JPG", jpeg);
     let metadata = inspect(&path, &scratch.target());
-    assert!(metadata.contains("Dimensions: 10 × 15"), "{metadata}");
-    assert!(metadata.contains("Camera: Cam"), "{metadata}");
+    assert_eq!(
+        metadata,
+        "Dimensions: 10 × 15\nCamera: Cam\nMake: Studio, \"ABC\"\nLens: NIKKOR Z 24-70mm f/4 S\n\
+         Captured: 2026-07-14 13:19:03\nFocal length: 24 mm"
+    );
     assert_eq!(image::image_dimensions(scratch.target()).unwrap(), (10, 15));
+}
+
+#[test]
+fn cached_exif_cleanup_recognizes_truncated_padding_and_preserves_punctuation() {
+    let photo = Path::new("shot.NEF");
+    let mut legacy = format!("Wide\",{}", " \"\",".repeat(80));
+    legacy.truncate(Details::FIELD_LIMIT);
+    assert_eq!(
+        clean_cached_exif(
+            photo,
+            format!("Lens: {legacy}\nCamera: Cam\",\nCaptured: ,")
+        ),
+        "Lens: Wide\nCamera: Cam"
+    );
+    let clean = "Make: Studio, \"ABC\"\nArtist: Doe, Jane \"JJ\",\nLens: 24,5 mm";
+    assert_eq!(clean_cached_exif(photo, clean.into()), clean);
+    let audio = "Artist: , \"\",\nAlbum: A, B";
+    assert_eq!(
+        clean_cached_exif(Path::new("song.mp3"), audio.into()),
+        audio
+    );
 }
 
 #[test]

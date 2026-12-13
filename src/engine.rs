@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior, params};
 
-use crate::media::Kind;
+use crate::media::{Kind, clean_cached_exif};
 
 mod scan;
 mod sources;
@@ -217,6 +217,7 @@ impl Library {
             } else {
                 Kind::for_path(&path)
             };
+            let details = clean_cached_exif(&path, row.get(8)?);
             Ok(Item {
                 id: row.get(0)?,
                 catalog_id: row.get(1)?,
@@ -228,7 +229,7 @@ impl Library {
                 thumbnail: row
                     .get::<_, Option<String>>(7)?
                     .and_then(|name| self.thumbnail(&name)),
-                details: row.get(8)?,
+                details,
                 rating: row.get(9)?,
                 favorite: row.get(10)?,
                 tags: row.get(11)?,

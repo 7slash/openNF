@@ -9,7 +9,7 @@ use chrono::{DateTime, Local, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::{Catalog, Library, ScanOptions, encode, source_name};
-use crate::media::{inspect, open_zip};
+use crate::media::{clean_cached_exif, inspect, open_zip};
 
 #[derive(Debug, PartialEq)]
 struct Snapshot {
@@ -342,7 +342,7 @@ impl Scanner<'_> {
                     .as_ref()
                     .is_none_or(|name| self.library.thumbnail(name).is_some_and(|p| p.is_file()))
             {
-                return Ok((thumbnail, details));
+                return Ok((thumbnail, clean_cached_exif(relative, details)));
             }
         }
         let file = format!("{}.jpg", self.catalog.count);
