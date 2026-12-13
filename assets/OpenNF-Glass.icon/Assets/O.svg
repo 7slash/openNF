@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128">
+<defs>
+<linearGradient id="top" x2=".75" y2="1">
+      <stop stop-color="#ccfbff"/>
+      <stop offset=".55" stop-color="#8fe2ff"/>
+      <stop offset="1" stop-color="#68baff"/>
+    </linearGradient>
+</defs>
+<g transform="translate(64 64) scale(.92 1.062325) translate(-64 -64)">
+<path id="O" fill="url(#top)" fill-rule="evenodd"
+          d="M16 40 64 16 112 40 64 64Z M42 40 64 29 86 40 64 51Z"/>
+</g>
+</svg>

@@ -44,8 +44,8 @@ cp -X packaging/Info.plist "$plist"
 # Apple version keys accept numeric components only.
 plutil -insert CFBundleShortVersionString -string "${version%%[-+]*}" "$plist"
 plutil -insert CFBundleVersion -string "${version%%[-+]*}" "$plist"
+packaging/macos-icon.sh assets/OpenNF.icon "$resources" "$plist"
 plutil -lint "$plist"
-packaging/macos-icon.sh assets/icon.svg "$resources/openNF.icns"
 
 if [[ -f THIRD_PARTY.md ]]; then
     cp -X THIRD_PARTY.md "$resources/"
