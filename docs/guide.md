@@ -46,7 +46,7 @@ Open **Settings** at the bottom of the sidebar or press **Cmd/Ctrl + comma**. Ch
 - **Browsing** adjusts thumbnail size, grid details, row density and sort order.
 - **Scanning** sets depth, hidden files, previews, ZIP indexing, checksums and automatic refresh for new catalogs. Refresh opens with the options saved for that catalog.
 
-Collapse individual sidebar sections to keep frequently used groups visible. **Reset defaults** restores preferences and keeps catalogs, annotations, collections and saved searches.
+Drag the sidebar’s right edge to resize it. openNF remembers the width when you hide the sidebar or restart the app. Collapse individual sections to keep frequently used groups visible. **Reset defaults** restores preferences and keeps catalogs, annotations, collections and saved searches.
 
 Open **All Actions** with **Cmd/Ctrl + Shift + P** or the button beside Settings. Type a few words, navigate with the arrow keys, then press Enter. This also gives access to menu commands on platforms without a global menu bar.
 

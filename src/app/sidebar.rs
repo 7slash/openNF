@@ -3,6 +3,27 @@
 use super::chrome::nav;
 use super::*;
 
+const MIN_WIDTH: f32 = 180.;
+
+pub(super) fn width_limit(available: f32) -> f32 {
+    available.floor().clamp(MIN_WIDTH, 480.)
+}
+
+pub(super) struct Resize {
+    origin: Pixels,
+    start: f32,
+}
+
+impl Resize {
+    fn width(&self, x: Pixels, limit: f32) -> f32 {
+        (self.start + f32::from(x - self.origin))
+            .round()
+            .clamp(MIN_WIDTH, limit)
+    }
+}
+
+struct SidebarDrag;
+
 const KINDS: [Kind; 9] = [
     Kind::Image,
     Kind::Video,
@@ -373,7 +394,55 @@ impl Workspace {
             .into_any_element()
     }
 
-    pub(super) fn sidebar(&self, cx: &Cx) -> Div {
+    pub(super) fn visible_sidebar_width(&self, window: &Window, limit: f32) -> f32 {
+        if !self.sidebar {
+            return 0.;
+        }
+        // GPUI redraws on every drag move. Keep the preferred width untouched
+        // until release, even when the window temporarily constrains it.
+        match &self.sidebar_drag {
+            Some(drag) => drag.width(window.mouse_position().x, limit),
+            None => self.sidebar_width.clamp(MIN_WIDTH, limit),
+        }
+    }
+
+    pub(super) fn sidebar_handle(&self, width: f32, limit: f32, cx: &Cx) -> Stateful<Div> {
+        let release = move |s: &mut Self, e: &MouseUpEvent, _: &mut Window, cx: &mut Cx| {
+            let Some(drag) = s.sidebar_drag.take() else {
+                return;
+            };
+            let width = drag.width(e.position.x, limit);
+            if width != drag.start {
+                s.sidebar_width = width;
+                s.prefs.set("sidebar_width", &width.to_string());
+            }
+            cx.notify();
+        };
+        div()
+            .id("sidebar-resize")
+            .debug_selector(|| "sidebar-resize".into())
+            .absolute()
+            .top_0()
+            .left(px(width - 4.))
+            .w(px(8.))
+            .block_mouse_except_scroll()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, e: &MouseDownEvent, _, _| {
+                    s.motion.cancel();
+                    s.sidebar_drag = Some(Resize {
+                        origin: e.position.x,
+                        start: width,
+                    });
+                }),
+            )
+            .on_drag(SidebarDrag, |_, _, _, cx| cx.new(|_| Empty))
+            .on_mouse_up(MouseButton::Left, cx.listener(release))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(release))
+    }
+
+    pub(super) fn sidebar(&self, width: f32, cx: &Cx) -> Div {
         let side = uniform_list(
             "navigation",
             self.navigation_count(),
@@ -394,7 +463,8 @@ impl Workspace {
         .min_h_0();
         col()
             .flex_none()
-            .w(px(LEFT))
+            .debug_selector(|| "sidebar".into())
+            .w(px(width))
             .h_full()
             .bg(rgb(PANEL))
             .pt(px(6.))

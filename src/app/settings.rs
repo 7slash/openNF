@@ -511,7 +511,7 @@ impl Workspace {
         // any unrelated settings in this user's library.
         if let Err(err) = self.prefs.db.execute(
             "DELETE FROM settings WHERE name IN (
-                'mode', 'sections', 'sidebar', 'inspector', 'smooth_scroll', 'zoom', 'grid_info',
+                'mode', 'sections', 'sidebar', 'sidebar_width', 'inspector', 'smooth_scroll', 'zoom', 'grid_info',
                 'compact', 'sort', 'desc', 'scan_depth', 'scan_previews', 'scan_archives', 'scan_hidden','list_columns','list_widths','scan_checksums','scan_mount'
             )", []) {
             self.flash(format!("Could not reset settings. {err}"), cx);
@@ -523,6 +523,8 @@ impl Workspace {
         self.return_mode = self.mode;
         self.collapsed = 0;
         self.sidebar = true;
+        self.sidebar_width = DEFAULT_SIDEBAR_WIDTH;
+        self.sidebar_drag = None;
         self.inspector = true;
         self.smooth_scroll = true;
         self.zoom = 2;

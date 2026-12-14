@@ -532,6 +532,56 @@ fn selection_made_during_reload_tracks_ids_even_when_order_changes(cx: &mut Test
     });
 }
 
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn sidebar_tracks_the_toolbar_divider_and_remembers_dragged_width(cx: &mut TestAppContext) {
+    use gpui::{MouseButton, point};
+
+    let (home, view, cx) = workspace(cx);
+    let check = |cx: &mut VisualTestContext, width| {
+        cx.run_until_parked();
+        let side = cx.debug_bounds("sidebar").unwrap();
+        let divider = cx.debug_bounds("sidebar-divider").unwrap();
+        let toggle = cx.debug_bounds("sidebar-toggle").unwrap();
+        let handle = cx.debug_bounds("sidebar-resize").unwrap();
+        assert_eq!(side.right(), px(width));
+        assert_eq!(divider.right(), side.right());
+        assert_eq!(divider.left() - toggle.right(), px(8.));
+        assert_eq!(handle.center().x, side.right());
+        assert!(handle.contains(&divider.center()));
+        handle.center()
+    };
+    let origin = check(cx, 212.) + point(px(2.), px(0.));
+    cx.simulate_mouse_down(origin, MouseButton::Left, Modifiers::none());
+    for (dx, width) in [(8., 220.), (-100., 180.), (500., 480.), (100., 312.)] {
+        cx.simulate_mouse_move(
+            origin + point(px(dx), px(0.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        check(cx, width);
+    }
+    view.read_with(cx, |s, _| assert_eq!(s.prefs.get("sidebar_width"), ""));
+    // Release outside the handle and use the final pointer position.
+    cx.simulate_mouse_up(
+        origin + point(px(120.), px(0.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    check(cx, 332.);
+    let prefs = Settings::open(&home.0.join("db")).unwrap();
+    assert_eq!(prefs.get("sidebar_width"), "332");
+    click(&view, cx, "sidebar-toggle", Cmd::Sidebar);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sidebar-resize").is_none());
+    click(&view, cx, "sidebar-toggle", Cmd::Sidebar);
+    check(cx, 332.);
+    cx.simulate_resize(size(px(870.), px(560.)));
+    check(cx, 212.);
+    cx.simulate_resize(size(px(1280.), px(800.)));
+    check(cx, 332.);
+}
+
 #[gpui::test]
 fn sidebar_sections_persist_and_coexist_with_saved_searches(cx: &mut TestAppContext) {
     let (home, view, cx) = workspace(cx);
