@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior, params};
 
-use crate::media::{Kind, clean_cached_exif};
+use crate::media::{Kind, PreviewMode, clean_cached_exif};
 
 mod checksums;
 mod identity;
@@ -67,6 +67,7 @@ pub struct Library {
 pub struct ScanOptions {
     pub hidden: bool,
     pub previews: bool,
+    pub preview_mode: PreviewMode,
     pub archives: bool,
     pub checksums: bool,
     pub auto_refresh: bool,
@@ -79,6 +80,7 @@ impl Default for ScanOptions {
         Self {
             hidden: false,
             previews: true,
+            preview_mode: PreviewMode::default(),
             archives: true,
             checksums: false,
             auto_refresh: false,
@@ -174,6 +176,8 @@ impl Library {
             (
                 "catalogs",
                 &[
+                    ("preview_version", "INTEGER NOT NULL DEFAULT 0"),
+                    ("preview_mode", "INTEGER NOT NULL DEFAULT 640"),
                     ("checksums", "INTEGER NOT NULL DEFAULT 0"),
                     ("auto_refresh", "INTEGER NOT NULL DEFAULT 0"),
                     ("relinked", "INTEGER NOT NULL DEFAULT 0"),
@@ -241,7 +245,7 @@ impl Library {
         let mut statement = db.prepare(
             "SELECT id,root,scanned,item_count,bytes,skipped,hidden,previews,archives,max_depth,n.name,
                     checksums,auto_refresh,exclusions,identity,capacity,available,
-                    COUNT(*) OVER (PARTITION BY identity)>1,revision
+                    COUNT(*) OVER (PARTITION BY identity)>1,revision,preview_mode
              FROM catalogs LEFT JOIN catalog_names n ON catalogs.id=n.catalog_id ORDER BY id",
         )?;
         let rows = statement.query_map([], |row| {
@@ -259,6 +263,7 @@ impl Library {
                 options: ScanOptions {
                     hidden: row.get(6)?,
                     previews: row.get(7)?,
+                    preview_mode: PreviewMode::from_value(row.get(19)?),
                     archives: row.get(8)?,
                     max_depth: row.get(9)?,
                     checksums: row.get(11)?,
@@ -394,7 +399,10 @@ impl Library {
 
     fn thumbnail(&self, name: &str) -> Option<PathBuf> {
         // Only accept names the scanner generates, even if a database has been tampered with.
-        let (token, index) = name.strip_suffix(".jpg")?.split_once('/')?;
+        let (token, index) = name
+            .strip_suffix(".jpg")
+            .or_else(|| name.strip_suffix(".png"))?
+            .split_once('/')?;
         if token.len() != 32
             || !token.bytes().all(|c| c.is_ascii_hexdigit())
             || index.is_empty()

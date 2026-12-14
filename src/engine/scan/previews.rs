@@ -1,7 +1,7 @@
 //! Only uncached enrichment runs in parallel. The scanner owns traversal,
 //! SQLite, progress callbacks and publication for the lifetime of the scan.
 use super::*;
-use crate::media::Raster;
+use crate::media::{Buffered, BufferedFormat, Target, inspect_to};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, OnceLock, mpsc},
@@ -20,15 +20,15 @@ struct Preview {
     details: String,
 }
 
-type Key = (image::ImageFormat, [u8; 32]);
+type Key = (BufferedFormat, [u8; 32]);
 #[derive(Default)]
 struct Copies(Mutex<HashMap<Key, Arc<OnceLock<Preview>>>>);
 
 impl Copies {
-    fn render(&self, image: &Raster<'_>, create: impl FnOnce() -> Preview) -> Preview {
+    fn render(&self, input: &Buffered<'_>, create: impl FnOnce() -> Preview) -> Preview {
         // Match the format and all bytes. Store only the digest and outcome,
         // never a decoded image or a persistent verification baseline.
-        let key = (image.format, checksums::digest_bytes(image.bytes));
+        let key = (input.format, checksums::digest_bytes(input.bytes));
         let cell = {
             let mut seen = self.0.lock().unwrap();
             if seen.len() >= 4096 {
@@ -47,6 +47,7 @@ impl Job {
         draft: &Draft,
         copies: &Copies,
         original: &Metadata,
+        mode: PreviewMode,
         buffer: &mut Vec<u8>,
     ) -> Result<Self, PathBuf> {
         // A path can be replaced while waiting in the queue. In particular,
@@ -66,18 +67,36 @@ impl Job {
         {
             return Err(self.path);
         }
-        let file = format!("{}.jpg", self.index);
-        let target = draft.dir.join(&file);
+        let input = Buffered::load(&self.path, self.entry.size, buffer);
+        // Grayscale text compresses much better as lossless PNG.
+        let suffix = match &input {
+            #[cfg(target_os = "macos")]
+            Some(input) if input.format == BufferedFormat::Text => "png",
+            _ => "jpg",
+        };
+        let file = format!("{}.{suffix}", self.index);
+        let path = draft.dir.join(&file);
+        let target = Target { path: &path, mode };
         let preview = |details| Preview {
-            thumbnail: target.is_file().then(|| file.clone()),
+            thumbnail: path.is_file().then(|| file.clone()),
             details,
         };
-        let result = if Kind::for_path(&self.path) == Kind::Image
-            && let Some(image) = Raster::load(&self.path, self.entry.size, buffer)
-        {
-            copies.render(&image, || preview(image.inspect(&target)))
+        let result = if let Some(input) = input {
+            let result = copies.render(&input, || preview(input.inspect(target)));
+            // Installed providers can depend on the filename. Only share
+            // the rendering that depends solely on the buffered input.
+            #[cfg(target_os = "macos")]
+            let result = if result.thumbnail.is_none()
+                && input.can_try_provider()
+                && target.quick_look(&self.path)
+            {
+                preview(result.details)
+            } else {
+                result
+            };
+            result
         } else {
-            preview(inspect(&self.path, &target))
+            preview(inspect_to(&self.path, target))
         };
         self.entry.details = result.details;
         if let Some(name) = result.thumbnail {
@@ -85,9 +104,9 @@ impl Job {
             // copy its own path while sharing the same encoded data.
             if name != file {
                 let source = draft.dir.join(&name);
-                if fs::hard_link(&source, &target).is_err()
+                if fs::hard_link(&source, &path).is_err()
                     && !fs::read(&source)
-                        .is_ok_and(|jpeg| crate::media::save_preview(&target, &jpeg).is_ok())
+                        .is_ok_and(|bytes| crate::media::save_preview(&path, &bytes).is_ok())
                 {
                     // Even a full disk must not discard a usable preview.
                     self.entry.thumbnail = Some(format!("{}/{name}", draft.token));
@@ -107,6 +126,7 @@ struct Workers<'a> {
     copies: Copies,
     draft: &'a Draft,
     original: &'a Metadata,
+    mode: PreviewMode,
     cancel: &'a AtomicBool,
 }
 
@@ -120,7 +140,13 @@ impl Workers<'_> {
             if self.cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let result = job.inspect(self.draft, &self.copies, self.original, &mut buffer);
+            let result = job.inspect(
+                self.draft,
+                &self.copies,
+                self.original,
+                self.mode,
+                &mut buffer,
+            );
             if completed.send(result).is_err() {
                 break;
             }
@@ -136,6 +162,7 @@ impl Scanner<'_> {
             copies: Copies::default(),
             draft: self.draft,
             original: self.original,
+            mode: self.catalog.options.preview_mode,
             cancel: self.cancel,
         };
         // Join before checking the source, publishing, or removing the draft.
@@ -209,7 +236,13 @@ fn queued_file_is_rechecked_before_opening() -> Result<()> {
             entry: Entry::from_metadata(&path, &meta, &original),
             index: 0,
         }
-        .inspect(&draft, &Copies::default(), &original, &mut Vec::new())
+        .inspect(
+            &draft,
+            &Copies::default(),
+            &original,
+            PreviewMode::default(),
+            &mut Vec::new(),
+        )
         .err()
     };
     fs::write(&path, "other contents")?;

@@ -5,7 +5,7 @@
 ## Start a library
 
 1. Choose **Add Catalog** or drop folders onto the window. Each selected folder or volume becomes a separate catalog. A batch shares the scan options shown in the dialog.
-2. Choose the scan options and click **Start Scan**. By default openNF scans all levels, skips hidden files, saves previews and metadata, and indexes ZIP contents. Checksums and refresh on mount are off. For a faster inventory, turn off **Save previews and metadata** and **Browse ZIP contents**. This skips text excerpts and media previews. On macOS, Finder tags and colors are still recorded.
+2. Choose the scan options and click **Start Scan**. By default openNF scans all levels, skips hidden files, saves [previews up to 640 px](#choose-saved-previews) and metadata, and indexes ZIP contents. Checksums and refresh on mount are off. For a faster inventory, turn off **Save previews and metadata** and **Browse ZIP contents**. This skips text excerpts and media previews. On macOS, Finder tags and colors are still recorded.
 3. Use **All Items** to search across sources. Select a catalog to browse its top level. Double-click a folder or indexed ZIP to go inside. The filter menu can include subfolders even when the search field is empty.
 4. Use the inspector to rate items, mark favorites, add comma-separated tags or write a note. These changes stay in the library. **Open** and **Reveal** use the original file when available.
 5. Right-click a catalog to see its information, rename it, reconnect a moved source or refresh it. **Remove Catalog** asks for confirmation and deletes the snapshot, cached previews and annotations. The original files stay in place.
@@ -83,6 +83,15 @@ Sizes use decimal units. Numeric filters also include `height`, `pages`, `year` 
 
 Other predicates include `is:online` and `is:duplicate`. **Recent Files** uses the last 30 days of modification times. Results may include folders and virtual archive entries. The displayed byte total sums the listed files, so it can include a ZIP and its members.
 
+## Choose saved previews
+
+In **Settings → Scanning**, turn on **Save previews and metadata** to choose a default for new catalogs. You can also choose when starting a scan. For an existing catalog, connect its source, right-click the catalog and choose **Refresh catalog…**. Each catalog remembers its own choice.
+
+- **Embedded** uses the file’s built-in preview when available. It can save decoding time, though some cameras store very small thumbnails. If needed, openNF generates a preview. Both are capped at 640 px.
+- **256 px**, **640 px** (default) and **1280 px** set the maximum length of the longest edge. Choose 256 px to save space or 1280 px for more detail in Gallery. Smaller originals, embedded covers and previews supplied by other apps may be smaller than the selected size.
+
+Changing the choice rebuilds previews on the next successful refresh. Adjusting the grid thumbnail size only changes the display. After upgrading an older catalog, refresh once with previews enabled to fill in missing previews, including HEIC photos. Existing saved images are reused when the choice stays the same.
+
 ## Preview and use originals
 
 On macOS press **Space** for [Quick Look](https://developer.apple.com/documentation/quicklookui/qlpreviewpanel). A connected PDF can be paged through in Quick Look. If the source is offline, openNF can show the cached preview instead. **Gallery** works from catalog previews and is the Space shortcut on platforms without native previews.
@@ -134,13 +143,16 @@ Every regular file can be cataloged, including unrecognized formats. The [extens
 
 | Family | Offline content |
 | --- | --- |
-| Images | Up to 640 px JPEG previews of supported JPEG, PNG, GIF, TIFF, BMP, ICO, WebP, EXR, HDR, PNM, TGA and QOI files. Selected EXIF fields and orientation when available. |
-| Camera and design | Compatible RAW and HEIC containers can supply EXIF and embedded JPEGs. PSD and PSB can supply dimensions and an embedded preview. No RAW development or native HEIC decoding. |
+| Images | JPEG, PNG, GIF, TIFF, BMP, ICO, WebP, EXR, HDR, PNM, TGA and QOI. On macOS, [ImageIO](https://developer.apple.com/documentation/imageio/cgimagesource) can also decode HEIC and HEIF photos without an embedded JPEG, AVIF, JPEG 2000, ICNS and other system-supported formats. |
+| Camera and design | Selected EXIF fields, orientation, compatible RAW previews and Photoshop images. macOS can render supported camera formats, SVG and PDF-compatible Illustrator files. Packaged artwork includes Sketch, Figma, Adobe XD, Procreate, Krita, OpenRaster, FreeCAD and 3MF when a usable image is present. |
 | Audio and video | Supported audio tags, cover art and stream properties. Selected MP4 and QuickTime tracks provide duration, dimensions and codec information. On macOS, [AVFoundation](https://developer.apple.com/documentation/avfoundation/avassetimagegenerator) generates a thumbnail for supported local movies. |
-| Documents | First-page PDF previews and page counts on macOS using [Core Graphics](https://developer.apple.com/documentation/coregraphics/cgpdfdocument), basic uncompressed PDF information, selected Office and OpenDocument properties, available packaged previews and up to 256 characters from selected plain text, Markdown and subtitle formats. |
+| Documents and books | First-page PDF previews and page counts on macOS using [Core Graphics](https://developer.apple.com/documentation/coregraphics/cgpdfdocument), basic PDF information, selected Office and OpenDocument properties, Office, OpenDocument and iWork previews, EPUB covers and CBZ covers or first pages. |
+| Text and code | Up to 256 characters of searchable text for supported plain text, Markdown, subtitles, CSV and source code. On macOS a page preview is rendered from the first 1 KiB. |
 | Archives | ZIP, ZIPX, JAR, WAR, CBZ, APK and IPA directory entries when readable. Virtual members are browsable without extraction. Other archive formats are cataloged as files. |
 
-Preview extraction is best effort. The raster reader caps input at 96 MiB and decoded buffers at 160 MiB. ZIP indexing limits directory size to 32 MiB and entry count to 100,000. Encrypted or unusual formats may only have file information. Native NeoFinder databases and parallel changes from other catalog applications are outside this version's scope.
+On macOS, openNF also asks [Quick Look](https://developer.apple.com/documentation/quicklookthumbnailing/creating-quick-look-thumbnails-to-preview-files-in-your-app) for thumbnails of eligible files, including rich text, fonts, 3D models and other registered document types. Coverage depends on the macOS version, installed codecs and thumbnail providers. Some files that open with Space have no static thumbnail. Ordinary folders and individual archive members do not get these previews.
+
+Preview extraction is best effort. The portable raster reader caps input at 96 MiB and decoded buffers at 160 MiB. ZIP indexing limits directory size to 32 MiB and entry count to 100,000. Individual packaged preview images are limited to 4 MiB. Encrypted or unusual formats may only have file information. Native NeoFinder databases and parallel changes from other catalog applications are outside this version's scope.
 
 ## Library location
 

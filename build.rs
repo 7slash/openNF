@@ -50,7 +50,9 @@ fn main() {
         "AVFoundation",
         "CoreMedia",
         "CoreGraphics",
+        "CoreText",
         "ImageIO",
+        "QuickLookThumbnailing",
     ] {
         println!("cargo::rustc-link-lib=framework={framework}");
     }

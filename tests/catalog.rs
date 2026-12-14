@@ -322,3 +322,82 @@ fn browsing_archives_uses_virtual_folders_and_leaves_the_source_intact() -> Resu
     assert_eq!(fs::read_dir(ws.root.join("Disk"))?.count(), 2);
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn heic_photos_keep_orientation_color_and_reusable_previews_offline() -> Result<()> {
+    use exif::{Field, In, Tag, Value, experimental::Writer};
+    use image::ImageEncoder;
+    // Encode our own test pattern with the OS HEIC writer. No camera file or
+    // extra codec is needed, and the original has no EXIF thumbnail.
+    let ws = Workspace::new()?;
+    let orientation = Field {
+        tag: Tag::Orientation,
+        ifd_num: In::PRIMARY,
+        value: Value::Short(vec![6]),
+    };
+    let mut exif = std::io::Cursor::new(Vec::new());
+    let mut writer = Writer::new();
+    writer.push_field(&orientation);
+    writer.write(&mut exif, true)?;
+    let mut jpeg = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut jpeg);
+    encoder.set_exif_metadata(exif.into_inner())?;
+    encoder.encode_image(&image::RgbImage::from_fn(1024, 512, |x, _| {
+        if x < 512 {
+            image::Rgb([230, 0, 0])
+        } else {
+            image::Rgb([0, 0, 230])
+        }
+    }))?;
+    let pattern = ws.write("pattern.jpg", jpeg)?;
+    let folder = ws.root.join("Camera");
+    fs::create_dir(&folder)?;
+    let path = folder.join("frame.HEIC");
+    let output = std::process::Command::new("/usr/bin/sips")
+        .args(["--setProperty", "format", "heic"])
+        .arg(&pattern)
+        .arg("--out")
+        .arg(&path)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let original = fs::read(&path)?;
+    assert_eq!(&original[4..8], b"ftyp");
+    fs::copy(&path, folder.join("copy.heif"))?;
+    ws.scan("Camera")?;
+    let first = ws.library.items()?;
+    assert_eq!(first.len(), 2);
+    let thumbnail =
+        |item: &opennf::engine::Item| item.thumbnail.clone().expect("missing HEIC thumbnail");
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(
+        thumbnail(&first[0]).metadata()?.ino(),
+        thumbnail(&first[1]).metadata()?.ino()
+    );
+    ws.scan("Camera")?;
+    assert_eq!(original, fs::read(&path)?);
+    fs::rename(folder, ws.root.join("Offline"))?;
+    let index = ws.reopen()?;
+    assert!(index.online.is_empty());
+    for item in index.items.iter() {
+        assert_eq!(item.kind, Kind::Image);
+        assert!(
+            item.details.contains("Dimensions: 512 × 1024"),
+            "{}",
+            item.details
+        );
+        assert_eq!(
+            thumbnail(item),
+            thumbnail(first.iter().find(|i| i.id == item.id).unwrap())
+        );
+        let rgb = image::open(thumbnail(item))?.into_rgb8();
+        assert_eq!(rgb.dimensions(), (320, 640));
+        assert!(rgb.get_pixel(160, 100)[0] > 180);
+        assert!(rgb.get_pixel(160, 540)[2] > 180);
+    }
+    Ok(())
+}

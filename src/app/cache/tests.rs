@@ -137,6 +137,22 @@ fn decoder_scales_to_physical_pixels_and_converts_to_bgra() {
     assert!(decode(&key).is_err());
 }
 
+#[test]
+fn gallery_accepts_large_previews_and_list_icons_stay_small() {
+    let dir = Fixture::new();
+    for name in ["large.jpg", "excerpt.png"] {
+        let path = dir.0.join(name);
+        RgbImage::new(1280, 640).save(&path).unwrap();
+        let mut key = Key {
+            path: path.into(),
+            level: level_for(px(700.), 2.),
+        };
+        assert_eq!(decode(&key).unwrap().size(0), size(1280.into(), 640.into()));
+        key.level = level_for(px(23.), 2.);
+        assert_eq!(decode(&key).unwrap().size(0), size(48.into(), 24.into()));
+    }
+}
+
 #[cfg(feature = "visual-test")]
 #[gpui::test]
 fn stale_workers_yield_to_the_new_viewport_and_cache_errors(cx: &mut gpui::TestAppContext) {

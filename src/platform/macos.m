@@ -2,7 +2,9 @@
 // guaranteed autorelease pool. AppKit UI is restricted to the main thread.
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
+#import <QuickLookThumbnailing/QuickLookThumbnailing.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -177,24 +179,210 @@ static CGImageRef copyVideoFrame(NSURL *file, unsigned edge) {
 }
 
 // Callback is synchronous and the bytes are borrowed until it returns. Let the
-// same Rust code handle exclusive creation and removal of partial JPEG files.
-typedef void (*ReceiveJPEG)(void *context, const void *bytes, size_t length);
+// same Rust code handle exclusive creation and removal of partial preview files.
+typedef void (*ReceiveImage)(void *context, const void *bytes, size_t length);
 
-static void sendJPEG(CGImageRef image, void *context, ReceiveJPEG receive) {
+static void sendImage(CGImageRef image, bool png, void *context, ReceiveImage receive) {
     NSMutableData *data = [NSMutableData data];
     CGImageDestinationRef dest = CGImageDestinationCreateWithData(
-        (__bridge CFMutableDataRef)data, CFSTR("public.jpeg"), 1, NULL);
+        (__bridge CFMutableDataRef)data, png ? CFSTR("public.png") : CFSTR("public.jpeg"), 1, NULL);
     if (!dest) return;
-    NSDictionary *options = @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.85};
+    NSDictionary *options = png ? nil : @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.85};
     CGImageDestinationAddImage(dest, image, (__bridge CFDictionaryRef)options);
     if (CGImageDestinationFinalize(dest) && data.length) receive(context, data.bytes, data.length);
     CFRelease(dest);
 }
 
+// Finder providers can return transparent, wide-color or grayscale images.
+// Composite onto paper before JPEG encoding, especially for line drawings.
+static void sendPreview(CGImageRef image, unsigned edge, void *context, ReceiveImage receive) {
+    size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
+    if (!w || !h || w > 32768 || h > 32768 || w * h > 128 * 1024 * 1024) return;
+    if (MAX(w, h) > edge) {
+        double scale = (double)edge / MAX(w, h);
+        w = MAX(1, round(w * scale));
+        h = MAX(1, round(h * scale));
+    }
+    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, rgb, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
+    CGColorSpaceRelease(rgb);
+    if (!ctx) return;
+    CGRect bounds = CGRectMake(0, 0, w, h);
+    CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
+    CGContextFillRect(ctx, bounds);
+    CGContextDrawImage(ctx, bounds, image);
+    CGImageRef result = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (result) {
+        sendImage(result, false, context, receive);
+        CGImageRelease(result);
+    }
+}
+
+typedef struct { unsigned width, height; } ImageSize;
+
+// Borrow the scanner's buffer for small photos. For large camera files use
+// a URL so ImageIO can seek straight to the preview without buffering a RAW.
+ImageSize opennf_image_thumbnail(const char *path, const void *bytes, size_t length,
+                                 unsigned edge, bool embedded, void *context, ReceiveImage receive) {
+    @autoreleasepool {
+        NSDictionary *options = @{(__bridge NSString *)kCGImageSourceShouldCache: @NO};
+        CGImageSourceRef source = NULL;
+        if (bytes) {
+            CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, bytes, length, kCFAllocatorNull);
+            if (!data) return (ImageSize){0};
+            source = CGImageSourceCreateWithData(data, (__bridge CFDictionaryRef)options);
+            CFRelease(data);
+        } else {
+            NSURL *url = fileURL(path, NO);
+            if (url) source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, (__bridge CFDictionaryRef)options);
+        }
+        if (!source) return (ImageSize){0};
+        size_t index = CGImageSourceGetPrimaryImageIndex(source);
+        NSString *type = (__bridge NSString *)CGImageSourceGetType(source);
+        // A TIFF-shaped sensor mosaic isn't a developed image. Require a
+        // camera codec or the separate embedded-JPEG reader for those files.
+        if (!type || [type isEqualToString:UTTypeTIFF.identifier] || index >= CGImageSourceGetCount(source)) {
+            CFRelease(source);
+            return (ImageSize){0};
+        }
+        NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, index, NULL));
+        uint64_t w = [props[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedLongLongValue];
+        uint64_t h = [props[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedLongLongValue];
+        unsigned orientation = [props[(__bridge NSString *)kCGImagePropertyOrientation] unsignedIntValue];
+        ImageSize size = {0};
+        if (w && h && w <= 32768 && h <= 32768 && w * h <= 128 * 1024 * 1024) {
+            CFStringRef mode = embedded ? kCGImageSourceCreateThumbnailFromImageIfAbsent
+                                        : kCGImageSourceCreateThumbnailFromImageAlways;
+            NSDictionary *resize = @{
+                (__bridge NSString *)mode: @YES,
+                (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(MIN(edge, MAX(w, h)))
+            };
+            CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, index, (__bridge CFDictionaryRef)resize);
+            if (image) {
+                if (CGImageSourceGetStatusAtIndex(source, index) == kCGImageStatusComplete) {
+                    size = orientation >= 5 && orientation <= 8 ? (ImageSize){h, w} : (ImageSize){w, h};
+                    sendPreview(image, edge, context, receive);
+                }
+                CGImageRelease(image);
+            }
+        }
+        CFRelease(source);
+        return size;
+    }
+}
+
+// Quick Look can also serve other installed apps' document types. Avoid
+// sending every unrecognized extension or generic binary to the service.
+bool opennf_content_type(const char *extension) {
+    @autoreleasepool {
+        UTType *type = [UTType typeWithFilenameExtension:[NSString stringWithUTF8String:extension]];
+        return type.declared && [type conformsToType:UTTypeContent];
+    }
+}
+
+void opennf_quick_look(const char *path, unsigned edge, void *context, ReceiveImage receive) {
+    @autoreleasepool {
+        NSURL *file = fileURL(path, NO);
+        if (!file) return;
+        QLThumbnailGenerationRequest *request = [[QLThumbnailGenerationRequest alloc]
+            initWithFileAtURL:file size:CGSizeMake(edge, edge) scale:1
+            representationTypes:QLThumbnailGenerationRequestRepresentationTypeThumbnail];
+        QLThumbnailGenerator *generator = QLThumbnailGenerator.sharedGenerator;
+        dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+        __block QLThumbnailRepresentation *result = nil;
+        // A provider may respond after cancellation. Only the waiting worker
+        // can access the borrowed context or call back into Rust.
+        [generator generateBestRepresentationForRequest:request completionHandler:^(
+            QLThumbnailRepresentation *thumbnail, NSError *__unused error) {
+            if (thumbnail.type == QLThumbnailRepresentationTypeThumbnail) result = thumbnail;
+            dispatch_semaphore_signal(ready);
+        }];
+        if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC))) {
+            [generator cancelRequest:request];
+            return;
+        }
+        if (result.CGImage) sendPreview(result.CGImage, edge, context, receive);
+    }
+}
+
+// Keep the SVG and graphics context local to this worker. Supply bytes
+// without a base URL and rasterize directly into the bounded output bitmap.
+void opennf_svg_thumbnail(const void *bytes, size_t length, unsigned edge, void *context, ReceiveImage receive) {
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytes:bytes length:length];
+        Class svg = [NSImageRep imageRepClassForType:UTTypeSVG.identifier];
+        if (!svg || [NSImageRep imageRepClassForData:data] != svg) return;
+        NSImageRep *image = [[NSImage alloc] initWithData:data].representations.firstObject;
+        if (![image isKindOfClass:svg]) return;
+        NSSize size = image.size;
+        if (!isfinite(size.width) || !isfinite(size.height) || size.width <= 0 || size.height <= 0) return;
+        double longest = MAX(size.width, size.height);
+        size_t w = MAX(1, round((size.width / longest) * edge));
+        size_t h = MAX(1, round((size.height / longest) * edge));
+        CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, rgb, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
+        CGColorSpaceRelease(rgb);
+        if (!ctx) return;
+        CGRect bounds = CGRectMake(0, 0, w, h);
+        CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
+        CGContextFillRect(ctx, bounds);
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO];
+        BOOL drawn = [image drawInRect:bounds];
+        [NSGraphicsContext restoreGraphicsState];
+        CGImageRef result = drawn ? CGBitmapContextCreateImage(ctx) : NULL;
+        CGContextRelease(ctx);
+        if (result) {
+            sendImage(result, false, context, receive);
+            CGImageRelease(result);
+        }
+    }
+}
+
+// Text and source trees can contain many thousands of tiny files. Typeset a
+// bounded prefix locally instead of starting a Quick Look job for each one.
+void opennf_text_thumbnail(const void *bytes, size_t length, unsigned edge, bool png, void *context, ReceiveImage receive) {
+    @autoreleasepool {
+        NSString *text = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+        if (!text.length) return;
+        CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, 14, NULL);
+        if (!font) return;
+        NSAttributedString *string = [[NSAttributedString alloc] initWithString:text
+            attributes:@{(__bridge NSString *)kCTFontAttributeName: (__bridge id)font}];
+        CFRelease(font);
+        CTFramesetterRef setter = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)string);
+        if (!setter) return;
+        CGPathRef paper = CGPathCreateWithRect(CGRectMake(22, 22, 436, 556), NULL);
+        CTFrameRef frame = CTFramesetterCreateFrame(setter, CFRangeMake(0, 0), paper, NULL);
+        CGPathRelease(paper);
+        CFRelease(setter);
+        if (!frame) return;
+        CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
+        CGContextRef ctx = CGBitmapContextCreate(NULL, edge * 4 / 5, edge, 8, 0, gray, (CGBitmapInfo)kCGImageAlphaNone);
+        CGColorSpaceRelease(gray);
+        if (ctx) {
+            CGContextScaleCTM(ctx, edge / 600.0, edge / 600.0);
+            CGContextSetGrayFillColor(ctx, 1, 1);
+            CGContextFillRect(ctx, CGRectMake(0, 0, 480, 600));
+            CGContextSetGrayFillColor(ctx, 0, 1);
+            CTFrameDraw(frame, ctx);
+            CGImageRef image = CGBitmapContextCreateImage(ctx);
+            if (image) {
+                sendImage(image, png, context, receive);
+                CGImageRelease(image);
+            }
+            CGContextRelease(ctx);
+        }
+        CFRelease(frame);
+    }
+}
+
 // The Rust decoder has preflighted this same buffer. Require both readers
 // to agree on the source before asking ImageIO to decompress any pixels.
 static CGImageRef copyJPEGPreview(CGImageSourceRef source, unsigned width, unsigned height,
-                                  unsigned orientation, unsigned edge) {
+                                  unsigned orientation, unsigned edge, bool embedded) {
     CFStringRef type = CGImageSourceGetType(source);
     if (!type || !CFEqual(type, CFSTR("public.jpeg"))) return NULL;
     NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
@@ -204,15 +392,17 @@ static CGImageRef copyJPEGPreview(CGImageSourceRef source, unsigned width, unsig
         [props[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntValue] != height)
         return NULL;
 
-    // Scale the original, never substitute a small embedded thumbnail.
+    CFStringRef mode = embedded ? kCGImageSourceCreateThumbnailFromImageIfAbsent
+                                : kCGImageSourceCreateThumbnailFromImageAlways;
     NSDictionary *resize = @{
-        (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (__bridge NSString *)mode: @YES,
         (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
         (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(edge)
     };
     CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)resize);
     if (!image) return NULL;
-    if (MAX(CGImageGetWidth(image), CGImageGetHeight(image)) != edge ||
+    size_t longest = MAX(CGImageGetWidth(image), CGImageGetHeight(image));
+    if (longest > edge || (!embedded && longest != edge) ||
         CGImageSourceGetStatusAtIndex(source, 0) != kCGImageStatusComplete) {
         CGImageRelease(image);
         return NULL;
@@ -221,7 +411,7 @@ static CGImageRef copyJPEGPreview(CGImageSourceRef source, unsigned width, unsig
 }
 
 void opennf_jpeg_thumbnail(const void *bytes, size_t length, unsigned width, unsigned height,
-                           unsigned orientation, unsigned edge, void *context, ReceiveJPEG receive) {
+                           unsigned orientation, unsigned edge, bool embedded, void *context, ReceiveImage receive) {
     @autoreleasepool {
         CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, bytes, length, kCFAllocatorNull);
         if (!data) return;
@@ -229,16 +419,16 @@ void opennf_jpeg_thumbnail(const void *bytes, size_t length, unsigned width, uns
         CGImageSourceRef source = CGImageSourceCreateWithData(data, (__bridge CFDictionaryRef)options);
         CFRelease(data);
         if (!source) return;
-        CGImageRef image = copyJPEGPreview(source, width, height, orientation, edge);
+        CGImageRef image = copyJPEGPreview(source, width, height, orientation, edge, embedded);
         CFRelease(source);
         if (!image) return;
-        sendJPEG(image, context, receive);
+        sendImage(image, false, context, receive);
         CGImageRelease(image);
     }
 }
 
 void opennf_encode_rgb(const void *pixels, unsigned width, unsigned height,
-                       void *context, ReceiveJPEG receive) {
+                       void *context, ReceiveImage receive) {
     @autoreleasepool {
         size_t stride = (size_t)width * 3;
         CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, pixels, stride * height, NULL);
@@ -249,20 +439,20 @@ void opennf_encode_rgb(const void *pixels, unsigned width, unsigned height,
         CGColorSpaceRelease(rgb);
         CGDataProviderRelease(provider);
         if (image) {
-            sendJPEG(image, context, receive);
+            sendImage(image, false, context, receive);
             CGImageRelease(image);
         }
     }
 }
 
-size_t opennf_thumbnail(const char *path, bool pdf, unsigned edge, void *context, ReceiveJPEG receive) {
+size_t opennf_thumbnail(const char *path, bool pdf, unsigned edge, void *context, ReceiveImage receive) {
     @autoreleasepool {
         NSURL *url = fileURL(path, NO);
         if (!url) return 0;
         size_t pages = 0;
         CGImageRef image = pdf ? copyFirstPage(url, edge, &pages) : copyVideoFrame(url, edge);
         if (!image) return pages;
-        sendJPEG(image, context, receive);
+        sendImage(image, false, context, receive);
         CGImageRelease(image);
         return pages;
     }

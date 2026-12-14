@@ -68,13 +68,26 @@ pub(super) fn modal(title: &'static str, cx: &Cx) -> Div {
         )
 }
 pub(super) fn actions(title: &'static str, cmd: Cmd, cx: &Cx) -> Div {
+    let scan = matches!(cmd, Cmd::Scan);
+    let action = |button: Stateful<Div>, name: &'static str| {
+        button.when(scan, |b| {
+            b.role(Role::Button)
+                .aria_label(name)
+                .tab_index(0)
+                .focus_visible(|s| s.border_color(rgb(ACCENT)))
+                .debug_selector(|| format!("scan-{name}"))
+        })
+    };
     row()
         .mt(px(5.))
         .gap(px(9.))
         .justify_end()
-        .child(button("cancel", "Cancel", "", false).on_click(click(Cmd::Dismiss, cx)))
         .child(
-            button("confirm", title, "", true)
+            action(button("cancel", "Cancel", "", false), "Cancel")
+                .on_click(click(Cmd::Dismiss, cx)),
+        )
+        .child(
+            action(button("confirm", title, "", true), title)
                 .when(matches!(cmd, Cmd::Remove | Cmd::DeleteCollection), |e| {
                     e.bg(rgb(0xb2434d)).border_color(rgb(0xc94d5c))
                 })
@@ -103,6 +116,13 @@ fn check(
 ) -> Stateful<Div> {
     row()
         .id(title)
+        .role(Role::CheckBox)
+        .aria_label(title)
+        .aria_description(hint)
+        .aria_toggled(enabled.into())
+        .tab_index(0)
+        .focus_visible(|s| s.bg(rgb(0x394c74)))
+        .debug_selector(|| format!("scan-{title}"))
         .w_full()
         .items_start()
         .gap(px(11.))
@@ -125,7 +145,7 @@ fn check(
                 .min_w_0()
                 .gap(px(3.))
                 .child(bold(title, 13., TEXT))
-                .child(body(hint).text_size(px(12.))),
+                .child(body(hint).text_size(px(12.)).line_height(px(16.))),
         )
         .on_click(cx.listener(move |s, _, _, cx| {
             if let Some(Dialog::Configure(_, opts)) = &mut s.dialog {
@@ -137,35 +157,9 @@ fn check(
 
 impl Workspace {
     fn scan_dialog(&self, paths: &[PathBuf], opts: ScanOptions, cx: &Cx) -> Div {
-        let updating = self.index.sources.iter().any(|s| paths.contains(&s.root));
+        let existing = self.index.sources.iter().find(|s| paths.contains(&s.root));
+        let updating = existing.is_some();
         let batch = paths.len() > 1;
-        let mut levels = row().gap(px(4.)).p(px(3.)).bg(rgb(BASE)).rounded(px(6.));
-        for (level, title) in [
-            (Some(1), "Top level"),
-            (Some(2), "2 levels"),
-            (Some(5), "5 levels"),
-            (None, "All levels"),
-        ] {
-            let on = opts.max_depth == level;
-            levels = levels.child(
-                row()
-                    .id(title)
-                    .h(px(26.))
-                    .flex_1()
-                    .justify_center()
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .when(on, |e| e.bg(rgb(0x3c455b)))
-                    .hover(|s| s.bg(rgb(0x3a404d)))
-                    .child(label(title, 12., if on { 0xd5e2ff } else { SOFT }))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if let Some(Dialog::Configure(_, opts)) = &mut s.dialog {
-                            opts.max_depth = level;
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
         let hint = if opts.checksums && opts.auto_refresh {
             "Each refresh on mount will replace the saved checksum baseline."
         } else if batch {
@@ -177,7 +171,8 @@ impl Workspace {
         };
         let source = row()
             .bg(rgb(PANEL))
-            .p(px(11.))
+            .px(px(11.))
+            .py(px(8.))
             .rounded(px(6.))
             .gap(px(9.))
             .child(glyph("drive", 18., ACCENT))
@@ -202,75 +197,98 @@ impl Workspace {
                 .flex_1()
                 .text_ellipsis_start(),
             );
-        modal(
-            if batch {
-                "Scan multiple folders"
-            } else if updating {
-                "Refresh catalog"
-            } else {
-                "New catalog"
-            },
-            cx,
-        )
-        .w(px(540.))
-        .gap(px(8.))
-        .p(px(16.))
-        .child(source)
-        .child(
-            col()
-                .gap(px(7.))
-                .child(bold("Scan depth", 12., SOFT))
-                .child(levels),
-        )
-        .child(check(
-            "Save previews and metadata",
-            "Cache thumbnails, tags and short text excerpts.",
-            opts.previews,
-            |o| o.previews = !o.previews,
-            cx,
-        ))
-        .child(check(
-            "Browse ZIP contents",
-            "Index names and sizes without extracting files.",
-            opts.archives,
-            |o| o.archives = !o.archives,
-            cx,
-        ))
-        .child(check(
-            "Include hidden files",
-            "Also scan hidden folders and dotfiles.",
-            opts.hidden,
-            |o| o.hidden = !o.hidden,
-            cx,
-        ))
-        .child(check(
-            "SHA-256 checksums",
-            "Read file contents for duplicate matching and integrity checks.",
-            opts.checksums,
-            |o| o.checksums = !o.checksums,
-            cx,
-        ))
-        .child(check(
-            "Refresh on mount",
-            "Automatically rescan recognized drives while openNF is running.",
-            opts.auto_refresh,
-            |o| o.auto_refresh = !o.auto_refresh,
-            cx,
-        ))
-        .child(field(
-            "Exclude names or paths   ·   e.g.  *.tmp, Cache, build/*.log",
-            &self.fields[0],
-        ))
-        .child(body(hint).text_size(px(12.)))
-        .child(actions(
-            if updating && !batch {
-                "Refresh"
-            } else {
-                "Start Scan"
-            },
-            Cmd::Scan,
-            cx,
-        ))
+        let title = if batch {
+            "Scan multiple folders"
+        } else if updating {
+            "Refresh catalog"
+        } else {
+            "New catalog"
+        };
+        let panel = modal(title, cx)
+            .id("scan-dialog")
+            .role(Role::Dialog)
+            .aria_label(title)
+            .tab_group()
+            .debug_selector(|| "scan-dialog".into())
+            // GPUI activates focused controls on key release. Keep the Enter
+            // press from also triggering the workspace's default scan action.
+            .on_key_down(|e, _, cx| {
+                if e.keystroke.key == "enter" {
+                    cx.stop_propagation();
+                }
+            })
+            .w(px(540.))
+            .gap(px(8.))
+            .p(px(16.))
+            .child(source)
+            .child(
+                row()
+                    .gap(px(12.))
+                    .child(bold("Scan depth", 13., TEXT).flex_none())
+                    .child(settings::scan_depth(opts, cx).flex_1()),
+            )
+            .child(check(
+                "Save previews and metadata",
+                if !batch
+                    && opts.previews
+                    && existing.is_some_and(|s| {
+                        s.options.previews && s.options.preview_mode != opts.preview_mode
+                    })
+                {
+                    "Changing this setting rebuilds saved previews on refresh."
+                } else {
+                    settings::preview_hint(opts)
+                },
+                opts.previews,
+                |o| o.previews = !o.previews,
+                cx,
+            ))
+            .when(opts.previews, |panel| {
+                panel.child(div().pl(px(28.)).child(settings::preview_sizes(opts, cx)))
+            })
+            .child(check(
+                "Browse ZIP contents",
+                "Index names and sizes without extracting files.",
+                opts.archives,
+                |o| o.archives = !o.archives,
+                cx,
+            ))
+            .child(check(
+                "Include hidden files",
+                "Also scan hidden folders and dotfiles.",
+                opts.hidden,
+                |o| o.hidden = !o.hidden,
+                cx,
+            ))
+            .child(check(
+                "SHA-256 checksums",
+                "Read file contents for duplicate matching and integrity checks.",
+                opts.checksums,
+                |o| o.checksums = !o.checksums,
+                cx,
+            ))
+            .child(check(
+                "Refresh on mount",
+                "Automatically rescan recognized drives while openNF is running.",
+                opts.auto_refresh,
+                |o| o.auto_refresh = !o.auto_refresh,
+                cx,
+            ))
+            .child(field(
+                "Exclude names or paths   ·   e.g.  *.tmp, Cache, build/*.log",
+                &self.fields[0],
+            ))
+            .child(body(hint).text_size(px(12.)))
+            .child(actions(
+                if updating && !batch {
+                    "Refresh"
+                } else {
+                    "Start Scan"
+                },
+                Cmd::Scan,
+                cx,
+            ));
+        div().child(panel)
     }
 
     fn help(&self, cx: &Cx) -> Div {

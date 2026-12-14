@@ -142,9 +142,13 @@ impl Workspace {
             opts.max_depth
                 .map_or("All levels".to_owned(), |n| format!("Depth {n}")),
         ];
-        if opts.previews {
-            options.push("Previews".into());
-        }
+        let previews = if !opts.previews {
+            "Off".into()
+        } else if opts.preview_mode == opennf::media::PreviewMode::Embedded {
+            "Embedded when available, otherwise up to 640 px".into()
+        } else {
+            format!("Up to {} px on the longest edge", opts.preview_mode.edge())
+        };
         if opts.archives {
             options.push("ZIP contents".into());
         }
@@ -215,6 +219,7 @@ impl Workspace {
             ),
             ("Skipped", source.skipped.to_string()),
             ("Scan options", options.join("  ·  ")),
+            ("Previews", previews),
             (
                 "Drive ID",
                 if source.can_auto_refresh() {

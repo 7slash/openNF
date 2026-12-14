@@ -1,3 +1,4 @@
+use crate::media::PreviewMode;
 use anyhow::{Result, ensure};
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
@@ -15,19 +16,56 @@ struct FinderResult {
     label: c_int,
 }
 
-type ReceiveJpeg = unsafe extern "C" fn(*mut c_void, *const u8, usize);
+type ReceiveImage = unsafe extern "C" fn(*mut c_void, *const u8, usize);
+
+#[repr(C)]
+struct ImageSize {
+    width: u32,
+    height: u32,
+}
 
 unsafe extern "C" {
     fn opennf_watch_volumes(notify: unsafe extern "C" fn(*const c_char, bool));
     fn opennf_finder_tags(path: *const c_char) -> FinderResult;
     fn opennf_set_finder_tags(fd: c_int, tags: *const c_char, label: c_int) -> FinderResult;
     fn free(p: *mut c_void);
+    fn opennf_image_thumbnail(
+        path: *const c_char,
+        bytes: *const u8,
+        len: usize,
+        edge: u32,
+        embedded: bool,
+        context: *mut c_void,
+        receive: ReceiveImage,
+    ) -> ImageSize;
+    fn opennf_content_type(extension: *const c_char) -> bool;
+    fn opennf_quick_look(
+        path: *const c_char,
+        edge: u32,
+        context: *mut c_void,
+        receive: ReceiveImage,
+    );
+    fn opennf_text_thumbnail(
+        bytes: *const u8,
+        len: usize,
+        edge: u32,
+        png: bool,
+        context: *mut c_void,
+        receive: ReceiveImage,
+    );
+    fn opennf_svg_thumbnail(
+        bytes: *const u8,
+        len: usize,
+        edge: u32,
+        context: *mut c_void,
+        receive: ReceiveImage,
+    );
     fn opennf_thumbnail(
         path: *const c_char,
         pdf: bool,
         edge: u32,
         context: *mut c_void,
-        receive: ReceiveJpeg,
+        receive: ReceiveImage,
     ) -> usize;
     fn opennf_jpeg_thumbnail(
         bytes: *const u8,
@@ -36,15 +74,16 @@ unsafe extern "C" {
         height: u32,
         orientation: u32,
         edge: u32,
+        embedded: bool,
         context: *mut c_void,
-        receive: ReceiveJpeg,
+        receive: ReceiveImage,
     );
     fn opennf_encode_rgb(
         pixels: *const u8,
         width: u32,
         height: u32,
         context: *mut c_void,
-        receive: ReceiveJpeg,
+        receive: ReceiveImage,
     );
     fn opennf_open_with(
         path: *const c_char,
@@ -115,6 +154,7 @@ pub(crate) fn jpeg_thumbnail(
     (width, height): (u32, u32),
     orientation: u8,
     edge: u32,
+    embedded: bool,
 ) -> Option<Vec<u8>> {
     let mut data = Vec::new();
     // SAFETY: ImageIO borrows the compressed bytes only during this call.
@@ -126,6 +166,7 @@ pub(crate) fn jpeg_thumbnail(
             height,
             orientation.into(),
             edge,
+            embedded,
             (&raw mut data).cast(),
             receive,
         )
@@ -142,6 +183,87 @@ pub(crate) fn encode_rgb(image: &image::RgbImage) -> Option<Vec<u8>> {
             image.as_ptr(),
             image.width(),
             image.height(),
+            (&raw mut data).cast(),
+            receive,
+        )
+    };
+    (!data.is_empty()).then_some(data)
+}
+
+pub(crate) enum ImageSource<'a> {
+    File(&'a Path),
+    Bytes(&'a [u8]),
+}
+
+pub(crate) fn image_thumbnail(
+    source: ImageSource<'_>,
+    mode: PreviewMode,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let path;
+    let (file, bytes, len) = match source {
+        ImageSource::File(p) => {
+            path = CString::new(p.as_os_str().as_bytes()).ok()?;
+            (path.as_ptr(), std::ptr::null(), 0)
+        }
+        ImageSource::Bytes(b) => (std::ptr::null(), b.as_ptr(), b.len()),
+    };
+    let mut data = Vec::new();
+    // SAFETY: ImageIO borrows exactly one input and releases it before return.
+    let size = unsafe {
+        opennf_image_thumbnail(
+            file,
+            bytes,
+            len,
+            mode.edge(),
+            mode == PreviewMode::Embedded,
+            (&raw mut data).cast(),
+            receive,
+        )
+    };
+    (!data.is_empty()).then_some((data, size.width, size.height))
+}
+
+pub(crate) fn content_type(extension: &str) -> bool {
+    let Ok(extension) = CString::new(extension) else {
+        return false;
+    };
+    // SAFETY: the bridge borrows the terminated UTF-8 string for this call.
+    unsafe { opennf_content_type(extension.as_ptr()) }
+}
+
+pub(crate) fn quick_look(path: &Path, edge: u32) -> Option<Vec<u8>> {
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut data = Vec::new();
+    // SAFETY: only the waiting worker invokes receive, never the completion
+    // block that can outlive the path and output on a timeout.
+    unsafe { opennf_quick_look(path.as_ptr(), edge, (&raw mut data).cast(), receive) };
+    (!data.is_empty()).then_some(data)
+}
+
+pub(crate) fn text_thumbnail(text: &str, edge: u32, png: bool) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    // SAFETY: the input and output buffers are borrowed synchronously.
+    unsafe {
+        opennf_text_thumbnail(
+            text.as_ptr(),
+            text.len(),
+            edge,
+            png,
+            (&raw mut data).cast(),
+            receive,
+        )
+    };
+    (!data.is_empty()).then_some(data)
+}
+
+pub(crate) fn svg_thumbnail(bytes: &[u8], edge: u32) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    // SAFETY: the bridge copies the SVG and only borrows the output during this call.
+    unsafe {
+        opennf_svg_thumbnail(
+            bytes.as_ptr(),
+            bytes.len(),
+            edge,
             (&raw mut data).cast(),
             receive,
         )

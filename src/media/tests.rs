@@ -86,9 +86,9 @@ fn native_jpeg_preview_checks_headers_scales_the_source_and_preserves_color() {
         }
     });
     let original = encode_rgb(&pixels).unwrap();
-    assert!(jpeg_thumbnail(&original, (1280, 639), 1, 640).is_none());
-    assert!(jpeg_thumbnail(&original, pixels.dimensions(), 6, 640).is_none());
-    let preview = jpeg_thumbnail(&original, pixels.dimensions(), 1, 640).unwrap();
+    assert!(jpeg_thumbnail(&original, (1280, 639), 1, 640, false).is_none());
+    assert!(jpeg_thumbnail(&original, pixels.dimensions(), 6, 640, false).is_none());
+    let preview = jpeg_thumbnail(&original, pixels.dimensions(), 1, 640, false).unwrap();
     let thumb = image::load_from_memory(&preview).unwrap().into_rgb8();
     assert_eq!(thumb.dimensions(), (640, 320));
     assert!(thumb.get_pixel(100, 100)[0] > 180);
@@ -468,4 +468,100 @@ fn extracts_photoshop_thumbnail_from_a_named_resource() {
         "Dimensions: 1500 × 2000"
     );
     assert_eq!(image::image_dimensions(scratch.target()).unwrap(), (9, 12));
+}
+
+#[test]
+fn embedded_mode_uses_the_camera_jpeg_and_generated_modes_use_the_original() {
+    use exif::{Field, In, Tag, Value, experimental::Writer};
+    use image::ImageEncoder;
+    let scratch = Scratch::new();
+    let mut preview = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut preview)
+        .encode_image(&image::RgbImage::from_pixel(
+            48,
+            24,
+            image::Rgb([220, 5, 25]),
+        ))
+        .unwrap();
+    let orientation = Field {
+        tag: Tag::Orientation,
+        ifd_num: In::PRIMARY,
+        value: Value::Short(vec![6]),
+    };
+    let mut writer = Writer::new();
+    writer.push_field(&orientation);
+    writer.set_jpeg(&preview, In::THUMBNAIL);
+    let mut exif = std::io::Cursor::new(Vec::new());
+    writer.write(&mut exif, true).unwrap();
+    let mut jpeg = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut jpeg);
+    encoder.set_exif_metadata(exif.into_inner()).unwrap();
+    encoder
+        .encode_image(&image::RgbImage::from_pixel(
+            800,
+            400,
+            image::Rgb([25, 5, 220]),
+        ))
+        .unwrap();
+    let path = scratch.write("camera.jpg", jpeg);
+    for (mode, dimensions, channel) in [
+        (PreviewMode::Embedded, (24, 48), 0),
+        (PreviewMode::Small, (128, 256), 2),
+        (PreviewMode::Medium, (320, 640), 2),
+        (PreviewMode::Large, (400, 800), 2),
+    ] {
+        let target = scratch.target();
+        assert_eq!(
+            inspect_to(
+                &path,
+                Target {
+                    path: &target,
+                    mode
+                }
+            ),
+            "Dimensions: 400 × 800"
+        );
+        let thumb = image::open(&target).unwrap().into_rgb8();
+        assert_eq!(thumb.dimensions(), dimensions, "{mode:?}");
+        assert!(thumb.get_pixel(10, 10)[channel] > 180);
+        fs::remove_file(target).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn system_thumbnails_capture_document_contents_and_skip_generic_binaries() {
+    let scratch = Scratch::new();
+    assert!(!has_reader(Path::new("private.bin")));
+    assert!(!has_reader(Path::new("data.unknown-opennf-format")));
+    for (name, content) in [
+        (
+            "drawing.svg",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 150"><rect width="300" height="150" fill="blue"/></svg>"#,
+        ),
+        ("story.rtf", r"{\rtf1\ansi\fs60 A typeset page}"),
+        ("script.rs", "fn main() { println!(\"Hi\"); }"),
+    ] {
+        let path = scratch.write(name, content);
+        let target = scratch.target();
+        assert!(has_reader(&path));
+        inspect_to(
+            &path,
+            Target {
+                path: &target,
+                mode: PreviewMode::Small,
+            },
+        );
+        fs::remove_file(path).unwrap();
+        let thumb = image::open(&target)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .into_rgb8();
+        assert!(thumb.width().max(thumb.height()) <= 256);
+        assert!(thumb.pixels().any(|p| p[0] < 180), "{name}");
+        if name.ends_with(".svg") {
+            assert_eq!(thumb.dimensions(), (256, 128));
+            assert!(thumb.get_pixel(128, 64)[2] > 180);
+        }
+        fs::remove_file(target).unwrap();
+    }
 }

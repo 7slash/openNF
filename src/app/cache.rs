@@ -14,8 +14,20 @@ use std::{
 };
 
 // Physical pixels. Keep list icons small even on Retina displays and avoid a new
-// cache key for every pixel of a window resize. The scanner writes 640px JPEGs.
-const EDGES: [u32; 8] = [48, 96, 176, 256, 320, 416, 512, 640];
+// cache key for every pixel of a window resize. Only large views need the
+// additional resolutions offered by the largest scan preset.
+const EDGES: [u32; 10] = [
+    48,
+    96,
+    176,
+    256,
+    320,
+    416,
+    512,
+    640,
+    960,
+    opennf::media::PreviewMode::Large.edge(),
+];
 const WORKERS: usize = 2;
 const QUEUE_LIMIT: usize = 12;
 const UPLOAD_LIMIT: usize = 6;
@@ -372,7 +384,12 @@ fn decode(key: &Key) -> anyhow::Result<Arc<RenderImage>> {
     let file = File::open(&key.path)?;
     let meta = file.metadata()?;
     anyhow::ensure!(meta.is_file() && meta.len() <= 4 * 1024 * 1024);
-    let mut reader = ImageReader::with_format(BufReader::new(file), ImageFormat::Jpeg);
+    let format = match key.path.extension().and_then(|ext| ext.to_str()) {
+        Some("jpg") => ImageFormat::Jpeg,
+        Some("png") => ImageFormat::Png,
+        _ => anyhow::bail!("Unknown catalog preview format"),
+    };
+    let mut reader = ImageReader::with_format(BufReader::new(file), format);
     let mut limits = Limits::default();
     limits.max_image_width = EDGES.last().copied();
     limits.max_image_height = EDGES.last().copied();
