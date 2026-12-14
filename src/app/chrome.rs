@@ -1,5 +1,7 @@
 use super::*;
 
+const FOOTER_HEIGHT: f32 = 32.;
+
 // Some Wayland compositors leave the resize handles to the client.
 fn resize_areas() -> impl Iterator<Item = Div> {
     use ResizeEdge::*;
@@ -95,10 +97,8 @@ impl Workspace {
                 .unwrap_or_default(),
         }
     }
-    fn toolbar(&self, window: &Window, cx: &Cx) -> Div {
+    fn toolbar(&self, sidebar_width: f32, client: bool, window: &Window, cx: &Cx) -> Div {
         let is_mac = cfg!(target_os = "macos");
-        let client = cfg!(target_os = "linux")
-            && matches!(window.window_decorations(), Decorations::Client { .. });
         let drag_area = || {
             row().h_full().when(is_mac || client, |e| {
                 e.on_mouse_down(MouseButton::Left, |event, window, _| {
@@ -161,14 +161,24 @@ impl Workspace {
                         .on_click(click(Cmd::Clear, cx)),
                 )
             });
-        let left = drag_area()
+        // Keep the toggle clear of the macOS window controls when collapsed.
+        let left = row()
             .flex_none()
-            .w(px(if client { 130. } else { LEFT }))
-            .pl(px(if is_mac { 86. } else { 18. }))
-            .pr(px(12.))
-            .gap(px(7.))
-            .child(img("icon.svg").size(px(25.)).flex_none())
-            .child(bold("openNF", 16., TEXT));
+            .h_full()
+            .w(px(sidebar_width.max(if is_mac { 124. } else { 52. })))
+            .mr(px(5.))
+            .child(drag_area().flex_1())
+            .child(
+                icon_btn("sidebar", "sidebar", "Toggle sidebar", false)
+                    .debug_selector(|| "sidebar-toggle".into())
+                    .on_click(click(Cmd::Sidebar, cx)),
+            )
+            .child(
+                rule()
+                    .ml(px(8.))
+                    .mr_0()
+                    .debug_selector(|| "sidebar-divider".into()),
+            );
         let mut bar = row()
             .flex_none()
             .bg(rgb(BAR))
@@ -177,12 +187,7 @@ impl Workspace {
             .h(px(54.))
             .pr(px(14.))
             .gap(px(3.))
-            .child(left)
-            .child(
-                icon_btn("sidebar", "sidebar", "Toggle sidebar", false)
-                    .on_click(click(Cmd::Sidebar, cx)),
-            )
-            .child(rule());
+            .child(left);
         for (key, tip, cmd, on) in [
             ("prev", "Back", Cmd::Back, !self.past.is_empty()),
             ("next", "Forward", Cmd::Forward, !self.next.is_empty()),
@@ -350,9 +355,9 @@ impl Workspace {
                     .on_click(click(Cmd::Show(Dialog::More), cx)),
             )
     }
-    fn footer(&self, cx: &Cx) -> Div {
+    fn footer(&self, sidebar_width: f32, cx: &Cx) -> Div {
         let mut bar = row()
-            .h(px(32.))
+            .h(px(FOOTER_HEIGHT))
             .flex_none()
             .bg(rgb(PANEL))
             .border_t_1()
@@ -362,7 +367,7 @@ impl Workspace {
         let n = self.index.sources.len();
         bar = bar.child(
             row()
-                .w(px(LEFT - 16.))
+                .when(self.sidebar, |v| v.w(px(sidebar_width - 16.)))
                 .gap(px(8.))
                 .child(dot(if self.index.online.is_empty() {
                     FAINT
@@ -621,9 +626,15 @@ impl Render for Workspace {
         );
         self.cache.update(cx, |cache, _| cache.begin_frame());
         let width = f32::from(w.viewport_size().width);
+        let client = cfg!(target_os = "linux")
+            && matches!(w.window_decorations(), Decorations::Client { .. });
         let right = self.inspector && self.current().is_some();
-        let workspace =
-            width - if self.sidebar { LEFT } else { 0. } - if right { RIGHT } else { 0. };
+        let inspector_width = if right { RIGHT } else { 0. };
+        // Reserve the browser's minimum layout and room for the toolbar controls.
+        let toolbar_min = if client { 540. } else { 420. };
+        let limit = sidebar::width_limit(width - (inspector_width + 384.).max(toolbar_min));
+        let sidebar_width = self.visible_sidebar_width(w, limit);
+        let workspace = width - sidebar_width - inspector_width;
         let content = if self.results.is_empty() {
             self.empty(cx).into_any_element()
         } else {
@@ -643,7 +654,7 @@ impl Render for Workspace {
             .min_h_0()
             .w_full()
             .items_start()
-            .when(self.sidebar, |v| v.child(self.sidebar(cx)))
+            .when(self.sidebar, |v| v.child(self.sidebar(sidebar_width, cx)))
             .child(main)
             .when(right, |v| v.child(self.inspector(cx)));
         col()
@@ -698,14 +709,16 @@ impl Render for Workspace {
                     s.configure(paths.paths().to_vec(), cx);
                 }
             }))
-            .child(self.toolbar(w, cx))
+            .child(self.toolbar(sidebar_width, client, w, cx))
             .child(body)
-            .child(self.footer(cx))
-            .when(
-                cfg!(target_os = "linux")
-                    && matches!(w.window_decorations(), Decorations::Client { .. }),
-                |e| e.children(resize_areas()),
-            )
+            .child(self.footer(sidebar_width, cx))
+            .when(self.sidebar, |v| {
+                v.child(
+                    self.sidebar_handle(sidebar_width, limit, cx)
+                        .bottom(px(FOOTER_HEIGHT)),
+                )
+            })
+            .when(client, |e| e.children(resize_areas()))
             .when_some(self.dialog.clone(), |v, d| {
                 let pinned = right || (matches!(d, Dialog::Filter) && self.inspector);
                 v.child(self.overlay(d, if pinned { RIGHT } else { 0. }, cx))

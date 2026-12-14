@@ -246,6 +246,8 @@ pub struct Workspace {
     return_mode: Mode,
     zoom: i32,
     sidebar: bool,
+    sidebar_width: f32,
+    sidebar_drag: Option<sidebar::Resize>,
     collapsed: u8,
     inspector: bool,
     results: Arc<Vec<usize>>,
@@ -351,6 +353,12 @@ impl Workspace {
             lib,
             collapsed: prefs.get("sections").parse().unwrap_or(0),
             sidebar: prefs.get("sidebar") != "false",
+            sidebar_width: prefs
+                .get("sidebar_width")
+                .parse::<u16>()
+                .map(f32::from)
+                .unwrap_or(DEFAULT_SIDEBAR_WIDTH),
+            sidebar_drag: None,
             smooth_scroll: prefs.get("smooth_scroll") != "false",
             compact: prefs.get("compact") == "true",
             grid_info: prefs.get("grid_info") != "false",
@@ -659,6 +667,7 @@ impl Workspace {
             }
             Cmd::Mode(m) => self.set_mode(m, cx),
             Cmd::Sidebar => {
+                self.sidebar_drag = None;
                 self.sidebar = !self.sidebar;
                 self.prefs.set("sidebar", &self.sidebar.to_string());
             }

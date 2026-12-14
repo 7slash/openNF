@@ -15,7 +15,7 @@ pub const ACTIVE: u32 = 0x2b3957;
 pub const GOOD: u32 = 0x62ce9c;
 pub const GOLD: u32 = 0xf4bd69;
 pub const RED: u32 = 0xff9292;
-pub const LEFT: f32 = 212.;
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 212.;
 pub const RIGHT: f32 = 274.;
 
 pub struct Assets;
