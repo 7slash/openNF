@@ -46,18 +46,35 @@ pub(crate) fn open_zip(path: &Path) -> Result<Package> {
     Ok(zip::ZipArchive::new(BufReader::new(file))?)
 }
 
-pub(super) fn inspect(path: &Path, target: &Path, ext: &str, details: &mut Details) -> Result<()> {
+pub(super) enum Format {
+    Text,
+    Pdf,
+    Package,
+}
+
+pub(super) fn format(ext: &str) -> Option<Format> {
     match ext {
-        "txt" | "text" | "md" | "markdown" | "srt" | "vtt" | "nfo" => {
+        "txt" | "text" | "md" | "markdown" | "srt" | "vtt" | "nfo" => Some(Format::Text),
+        "pdf" | "ai" => Some(Format::Pdf),
+        "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "odt" | "ott" | "ods" | "odp"
+        | "pages" | "key" | "numbers" | "sketch" | "kra" | "ora" | "procreate" => {
+            Some(Format::Package)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn inspect(path: &Path, target: &Path, ext: &str, details: &mut Details) -> Result<()> {
+    match format(ext) {
+        Some(Format::Text) => {
             let data = prefix(path, 1024)?;
             if !data.contains(&0) {
                 let text = String::from_utf8_lossy(&data);
                 details.field("Excerpt", text.trim_start_matches('\u{feff}'));
             }
         }
-        "pdf" | "ai" => pdf(path, details)?,
-        "docx" | "docm" | "xlsx" | "xlsm" | "pptx" | "pptm" | "odt" | "ott" | "ods" | "odp"
-        | "pages" | "key" | "numbers" | "sketch" | "kra" | "ora" | "procreate" => {
+        Some(Format::Pdf) => pdf(path, details)?,
+        Some(Format::Package) => {
             let mut package = open_zip(path)?;
             for name in ["docProps/core.xml", "docProps/app.xml", "meta.xml"] {
                 if let Ok(bytes) = part(&mut package, name, 256 * 1024) {
@@ -80,7 +97,7 @@ pub(super) fn inspect(path: &Path, target: &Path, ext: &str, details: &mut Detai
                 }
             }
         }
-        _ => {}
+        None => {}
     }
     Ok(())
 }

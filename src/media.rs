@@ -103,6 +103,18 @@ impl Kind {
     }
 }
 
+/// Avoid a cache lookup, worker and filesystem probes for unsupported types.
+/// Archive members are indexed separately by the scanner.
+pub(crate) fn has_reader(path: &Path) -> bool {
+    let ext = extension(path);
+    match Kind::from_extension(&ext) {
+        Kind::Image | Kind::Audio | Kind::Video => true,
+        Kind::Design if matches!(ext.as_str(), "psd" | "psb") => true,
+        Kind::Document | Kind::Design | Kind::Archive => documents::format(&ext).is_some(),
+        _ => false,
+    }
+}
+
 /// Enrichment is optional. Keep partial metadata if a reader encounters a damaged file.
 /// The caller supplies a fresh thumbnail path and never passes directories or symlinks.
 pub fn inspect(path: &Path, thumbnail_target: &Path) -> String {
@@ -229,4 +241,4 @@ fn audio(path: &Path, target: &Path, details: &mut Details) -> anyhow::Result<()
 }
 
 pub(crate) use documents::open_zip;
-pub(crate) use photo::clean_cached_exif;
+pub(crate) use photo::{Raster, clean_cached_exif, save_preview};

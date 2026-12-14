@@ -179,6 +179,82 @@ static CGImageRef copyVideoFrame(NSURL *file, unsigned edge) {
 // Callback is synchronous and the bytes are borrowed until it returns. Let the
 // same Rust code handle exclusive creation and removal of partial JPEG files.
 typedef void (*ReceiveJPEG)(void *context, const void *bytes, size_t length);
+
+static void sendJPEG(CGImageRef image, void *context, ReceiveJPEG receive) {
+    NSMutableData *data = [NSMutableData data];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)data, CFSTR("public.jpeg"), 1, NULL);
+    if (!dest) return;
+    NSDictionary *options = @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.85};
+    CGImageDestinationAddImage(dest, image, (__bridge CFDictionaryRef)options);
+    if (CGImageDestinationFinalize(dest) && data.length) receive(context, data.bytes, data.length);
+    CFRelease(dest);
+}
+
+// The Rust decoder has preflighted this same buffer. Require both readers
+// to agree on the source before asking ImageIO to decompress any pixels.
+static CGImageRef copyJPEGPreview(CGImageSourceRef source, unsigned width, unsigned height,
+                                  unsigned orientation, unsigned edge) {
+    CFStringRef type = CGImageSourceGetType(source);
+    if (!type || !CFEqual(type, CFSTR("public.jpeg"))) return NULL;
+    NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
+    NSNumber *rotation = props[(__bridge NSString *)kCGImagePropertyOrientation] ?: @1;
+    if (rotation.unsignedIntValue != orientation ||
+        [props[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedIntValue] != width ||
+        [props[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntValue] != height)
+        return NULL;
+
+    // Scale the original, never substitute a small embedded thumbnail.
+    NSDictionary *resize = @{
+        (__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(edge)
+    };
+    CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, 0, (__bridge CFDictionaryRef)resize);
+    if (!image) return NULL;
+    if (MAX(CGImageGetWidth(image), CGImageGetHeight(image)) != edge ||
+        CGImageSourceGetStatusAtIndex(source, 0) != kCGImageStatusComplete) {
+        CGImageRelease(image);
+        return NULL;
+    }
+    return image;
+}
+
+void opennf_jpeg_thumbnail(const void *bytes, size_t length, unsigned width, unsigned height,
+                           unsigned orientation, unsigned edge, void *context, ReceiveJPEG receive) {
+    @autoreleasepool {
+        CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, bytes, length, kCFAllocatorNull);
+        if (!data) return;
+        NSDictionary *options = @{(__bridge NSString *)kCGImageSourceShouldCache: @NO};
+        CGImageSourceRef source = CGImageSourceCreateWithData(data, (__bridge CFDictionaryRef)options);
+        CFRelease(data);
+        if (!source) return;
+        CGImageRef image = copyJPEGPreview(source, width, height, orientation, edge);
+        CFRelease(source);
+        if (!image) return;
+        sendJPEG(image, context, receive);
+        CGImageRelease(image);
+    }
+}
+
+void opennf_encode_rgb(const void *pixels, unsigned width, unsigned height,
+                       void *context, ReceiveJPEG receive) {
+    @autoreleasepool {
+        size_t stride = (size_t)width * 3;
+        CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, pixels, stride * height, NULL);
+        if (!provider) return;
+        CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+        CGImageRef image = CGImageCreate(width, height, 8, 24, stride, rgb, (CGBitmapInfo)kCGImageAlphaNone,
+                                         provider, NULL, false, kCGRenderingIntentDefault);
+        CGColorSpaceRelease(rgb);
+        CGDataProviderRelease(provider);
+        if (image) {
+            sendJPEG(image, context, receive);
+            CGImageRelease(image);
+        }
+    }
+}
+
 size_t opennf_thumbnail(const char *path, bool pdf, unsigned edge, void *context, ReceiveJPEG receive) {
     @autoreleasepool {
         NSURL *url = fileURL(path, NO);
@@ -186,15 +262,7 @@ size_t opennf_thumbnail(const char *path, bool pdf, unsigned edge, void *context
         size_t pages = 0;
         CGImageRef image = pdf ? copyFirstPage(url, edge, &pages) : copyVideoFrame(url, edge);
         if (!image) return pages;
-        NSMutableData *data = [NSMutableData data];
-        CGImageDestinationRef dest = CGImageDestinationCreateWithData(
-            (__bridge CFMutableDataRef)data, CFSTR("public.jpeg"), 1, NULL);
-        if (dest) {
-            NSDictionary *options = @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @0.85};
-            CGImageDestinationAddImage(dest, image, (__bridge CFDictionaryRef)options);
-            if (CGImageDestinationFinalize(dest) && data.length) receive(context, data.bytes, data.length);
-            CFRelease(dest);
-        }
+        sendJPEG(image, context, receive);
         CGImageRelease(image);
         return pages;
     }

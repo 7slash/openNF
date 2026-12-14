@@ -15,6 +15,8 @@ struct FinderResult {
     label: c_int,
 }
 
+type ReceiveJpeg = unsafe extern "C" fn(*mut c_void, *const u8, usize);
+
 unsafe extern "C" {
     fn opennf_watch_volumes(notify: unsafe extern "C" fn(*const c_char, bool));
     fn opennf_finder_tags(path: *const c_char) -> FinderResult;
@@ -25,8 +27,25 @@ unsafe extern "C" {
         pdf: bool,
         edge: u32,
         context: *mut c_void,
-        receive: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+        receive: ReceiveJpeg,
     ) -> usize;
+    fn opennf_jpeg_thumbnail(
+        bytes: *const u8,
+        len: usize,
+        width: u32,
+        height: u32,
+        orientation: u32,
+        edge: u32,
+        context: *mut c_void,
+        receive: ReceiveJpeg,
+    );
+    fn opennf_encode_rgb(
+        pixels: *const u8,
+        width: u32,
+        height: u32,
+        context: *mut c_void,
+        receive: ReceiveJpeg,
+    );
     fn opennf_open_with(
         path: *const c_char,
         context: *const c_void,
@@ -83,15 +102,55 @@ pub fn set_finder_tags(file: &File, tags: &str, color: u8) -> Result<(String, u8
     Ok((written, label))
 }
 
+unsafe extern "C" fn receive(ctx: *mut c_void, bytes: *const u8, len: usize) {
+    // SAFETY: called synchronously at most once, with bytes owned by
+    // NSData for the duration of this callback and a live Vec below.
+    unsafe {
+        (*ctx.cast::<Vec<u8>>()).extend_from_slice(std::slice::from_raw_parts(bytes, len));
+    }
+}
+
+pub(crate) fn jpeg_thumbnail(
+    bytes: &[u8],
+    (width, height): (u32, u32),
+    orientation: u8,
+    edge: u32,
+) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    // SAFETY: ImageIO borrows the compressed bytes only during this call.
+    unsafe {
+        opennf_jpeg_thumbnail(
+            bytes.as_ptr(),
+            bytes.len(),
+            width,
+            height,
+            orientation.into(),
+            edge,
+            (&raw mut data).cast(),
+            receive,
+        )
+    };
+    (!data.is_empty()).then_some(data)
+}
+
+pub(crate) fn encode_rgb(image: &image::RgbImage) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    // SAFETY: RgbImage stores at least width * height * 3 contiguous bytes.
+    // The bridge releases the data provider before returning.
+    unsafe {
+        opennf_encode_rgb(
+            image.as_ptr(),
+            image.width(),
+            image.height(),
+            (&raw mut data).cast(),
+            receive,
+        )
+    };
+    (!data.is_empty()).then_some(data)
+}
+
 /// Render from the original on the scanner's worker, never on the UI thread.
 pub(crate) fn thumbnail(path: &Path, pdf: bool, edge: u32) -> Option<(Vec<u8>, usize)> {
-    unsafe extern "C" fn receive(ctx: *mut c_void, bytes: *const u8, len: usize) {
-        // SAFETY: called synchronously at most once, with bytes owned by
-        // NSData for the duration of this callback and a live Vec below.
-        unsafe {
-            (*ctx.cast::<Vec<u8>>()).extend_from_slice(std::slice::from_raw_parts(bytes, len));
-        }
-    }
     let path = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut data = Vec::new();
     // SAFETY: the bridge does not retain either pointer after it returns,

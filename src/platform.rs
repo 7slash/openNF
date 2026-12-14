@@ -18,7 +18,7 @@ use std::{
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::thumbnail;
+pub(crate) use macos::{encode_rgb, jpeg_thumbnail, thumbnail};
 #[cfg(target_os = "macos")]
 pub use macos::{finder_tags, open_with, set_finder_tags, watch_volumes};
 

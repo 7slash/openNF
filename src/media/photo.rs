@@ -7,8 +7,9 @@ use image::{
 };
 use std::{
     fs::File,
-    io::{BufRead, Cursor, Seek, Write},
+    io::{BufRead, Cursor, Read, Seek, Write},
     path::Path,
+    sync::{Condvar, Mutex},
 };
 
 const MAX_INPUT: u64 = 96 * 1024 * 1024;
@@ -16,17 +17,108 @@ const MAX_DECODED: u64 = 160 * 1024 * 1024;
 const MAX_METADATA: u64 = 8 * 1024 * 1024;
 pub(super) const PREVIEW: u32 = 640;
 
-pub(super) fn image(path: &Path, target: &Path, ext: &str, details: &mut Details) -> Result<()> {
+// Keep the per-file allocation limits from multiplying by the entire pool.
+// Input and decoded allocations have separate budgets, always acquired in that order.
+struct LargeBuffers {
+    active: Mutex<usize>,
+    available: Condvar,
+}
+
+impl LargeBuffers {
+    const fn new() -> Self {
+        Self {
+            active: Mutex::new(0),
+            available: Condvar::new(),
+        }
+    }
+
+    fn reserve(&self) -> Reservation<'_> {
+        let active = self.active.lock().unwrap();
+        *self.available.wait_while(active, |n| *n >= 2).unwrap() += 1;
+        Reservation(self)
+    }
+}
+
+struct Reservation<'a>(&'a LargeBuffers);
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        *self.0.active.lock().unwrap() -= 1;
+        self.0.available.notify_one();
+    }
+}
+
+fn raster_format(ext: &str) -> Option<ImageFormat> {
     // Some camera formats have TIFF headers. Treating their mosaics as ordinary
     // RGB images can generate misleading previews, so look for a camera JPEG.
-    let format = match ext {
+    match ext {
         "jfif" | "jpe" | "mpo" => Some(ImageFormat::Jpeg),
         "apng" => Some(ImageFormat::Png),
         _ => ImageFormat::from_extension(ext),
-    };
-    if let Some(format) = format.filter(|f| f.reading_enabled())
-        && path.metadata()?.len() <= MAX_INPUT
+    }
+    .filter(|f| f.reading_enabled())
+}
+
+/// A scan can compare and render the exact same bytes without reading an
+/// original twice. Large images and camera formats retain their usual readers.
+pub(crate) struct Raster<'a> {
+    pub format: ImageFormat,
+    pub bytes: &'a [u8],
+}
+
+impl<'a> Raster<'a> {
+    pub fn load(path: &Path, size: u64, bytes: &'a mut Vec<u8>) -> Option<Self> {
+        if size > 16 * 1024 * 1024 {
+            return None;
+        }
+        let format = raster_format(&super::extension(path))?;
+        // The portable digest is expensive relative to decoding uncompressed files.
+        if !cfg!(target_os = "macos") && !matches!(format, ImageFormat::Jpeg | ImageFormat::Png) {
+            return None;
+        }
+        bytes.clear();
+        bytes.reserve_exact(size as usize + 1);
+        File::open(path)
+            .ok()?
+            .take(size + 1)
+            .read_to_end(bytes)
+            .ok()?;
+        (bytes.len() as u64 == size).then_some(Self { format, bytes })
+    }
+
+    pub fn inspect(&self, target: &Path) -> String {
+        let mut details = Details::default();
+        let _ = self.render(target, &mut details);
+        details.0.join("\n")
+    }
+
+    fn render(&self, target: &Path, details: &mut Details) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if self.format == ImageFormat::Jpeg {
+            return render_jpeg(self.bytes, target, details);
+        }
+        if self.format == ImageFormat::Tiff
+            && let Ok(exif) = camera_metadata(self.bytes)
+        {
+            camera_fields(&exif, details);
+        }
+        let reader = ImageReader::with_format(Cursor::new(self.bytes), self.format);
+        render(reader, target, Some(details), Orientation::NoTransforms)
+    }
+}
+
+pub(super) fn image(path: &Path, target: &Path, ext: &str, details: &mut Details) -> Result<()> {
+    if let Some(format) = raster_format(ext)
+        && let size = path.metadata()?.len()
+        && size <= MAX_INPUT
     {
+        static INPUTS: LargeBuffers = LargeBuffers::new();
+        let _input = (size > 32 * 1024 * 1024).then(|| INPUTS.reserve());
+        #[cfg(target_os = "macos")]
+        if format == ImageFormat::Jpeg {
+            let bytes = prefix(path, MAX_INPUT + 1)?;
+            ensure!(bytes.len() <= MAX_INPUT as usize);
+            return render_jpeg(&bytes, target, details);
+        }
         if format == ImageFormat::Tiff {
             // The image crate reads TIFF orientation but doesn't return its EXIF.
             if let Ok(exif) = read_camera_metadata(path) {
@@ -69,7 +161,11 @@ pub(super) fn image(path: &Path, target: &Path, ext: &str, details: &mut Details
 
 fn read_camera_metadata(path: &Path) -> Result<Exif> {
     // kamadak-exif buffers entire TIFF containers, including their pixel data.
-    let bytes = prefix(path, MAX_METADATA)?;
+    camera_metadata(&prefix(path, MAX_METADATA)?)
+}
+
+fn camera_metadata(bytes: &[u8]) -> Result<Exif> {
+    let bytes = &bytes[..bytes.len().min(MAX_METADATA as usize)];
     Ok(exif::Reader::new()
         .continue_on_error(true)
         .read_from_container(&mut Cursor::new(bytes))
@@ -168,26 +264,29 @@ pub(super) fn embedded(bytes: &[u8], target: &Path) -> Result<()> {
     render(reader, target, None, Orientation::NoTransforms)
 }
 
-fn render<R: BufRead + Seek>(
-    mut reader: ImageReader<R>,
-    target: &Path,
-    details: Option<&mut Details>,
-    fallback: Orientation,
-) -> Result<()> {
+fn limits() -> Limits {
     let mut limits = Limits::default();
     limits.max_image_width = Some(32_768);
     limits.max_image_height = Some(32_768);
     limits.max_alloc = Some(MAX_DECODED);
-    reader.limits(limits);
-    let mut decoder = reader.into_decoder()?;
+    limits
+}
+
+fn read_header(
+    decoder: &mut impl ImageDecoder,
+    details: Option<&mut Details>,
+    fallback: Orientation,
+) -> Result<Orientation> {
     let (w, h) = decoder.dimensions();
+    // The JPEG reader caches orientation when reading the EXIF block.
+    let exif = details.as_ref().and_then(|_| decoder.exif_metadata().ok()?);
     let orientation = match decoder.orientation() {
         Ok(Orientation::NoTransforms) | Err(_) => fallback,
         Ok(value) => value,
     };
     if let Some(details) = details {
         oriented_dimensions(details, w, h, orientation);
-        if let Ok(Some(bytes)) = decoder.exif_metadata()
+        if let Some(bytes) = exif
             && bytes.len() <= MAX_METADATA as usize
             && let Ok(exif) = exif::Reader::new().read_raw(bytes)
         {
@@ -196,6 +295,53 @@ fn render<R: BufRead + Seek>(
     }
     // Decoder allocation limits are best-effort. Bound our own output separately.
     ensure!(w > 0 && h > 0 && decoder.total_bytes() <= MAX_DECODED);
+    Ok(orientation)
+}
+
+#[cfg(target_os = "macos")]
+fn render_jpeg(bytes: &[u8], target: &Path, details: &mut Details) -> Result<()> {
+    // Both decoders see exactly the same bounded input, even if the source
+    // changes. image's JPEG decoder copies its entire reader just to parse
+    // the header. Try a short prefix first and fall back for long headers.
+    let header = &bytes[..bytes.len().min(128 * 1024)];
+    let mut reader = ImageReader::with_format(Cursor::new(header), ImageFormat::Jpeg);
+    reader.limits(limits());
+    let fields = if let Ok(mut decoder) = reader.into_decoder() {
+        let orientation = read_header(&mut decoder, Some(details), Orientation::NoTransforms)?;
+        let (w, h) = decoder.dimensions();
+        if let Some(jpeg) = crate::platform::jpeg_thumbnail(
+            bytes,
+            (w, h),
+            orientation.to_exif(),
+            PREVIEW.min(w.max(h)),
+        ) {
+            return save_preview(target, &jpeg);
+        }
+        // Keep a single copy of the camera fields when ImageIO declines.
+        None
+    } else {
+        Some(details)
+    };
+    render(
+        ImageReader::with_format(Cursor::new(bytes), ImageFormat::Jpeg),
+        target,
+        fields,
+        Orientation::NoTransforms,
+    )
+}
+
+fn render<R: BufRead + Seek>(
+    mut reader: ImageReader<R>,
+    target: &Path,
+    details: Option<&mut Details>,
+    fallback: Orientation,
+) -> Result<()> {
+    reader.limits(limits());
+    let mut decoder = reader.into_decoder()?;
+    let orientation = read_header(&mut decoder, details, fallback)?;
+    let (w, h) = decoder.dimensions();
+    static DECODES: LargeBuffers = LargeBuffers::new();
+    let _pixels = (decoder.total_bytes() > 32 * 1024 * 1024).then(|| DECODES.reserve());
     let image = DynamicImage::from_decoder(decoder)?;
     let mut thumb = if w.max(h) > PREVIEW {
         image.thumbnail(PREVIEW, PREVIEW)
@@ -203,12 +349,17 @@ fn render<R: BufRead + Seek>(
         image
     };
     thumb.apply_orientation(orientation);
+    let rgb = thumb.into_rgb8();
+    #[cfg(target_os = "macos")]
+    if let Some(jpeg) = crate::platform::encode_rgb(&rgb) {
+        return save_preview(target, &jpeg);
+    }
     let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, 85).encode_image(&thumb.into_rgb8())?;
+    JpegEncoder::new_with_quality(&mut jpeg, 85).encode_image(&rgb)?;
     save_preview(target, &jpeg)
 }
 
-pub(super) fn save_preview(target: &Path, jpeg: &[u8]) -> Result<()> {
+pub(crate) fn save_preview(target: &Path, jpeg: &[u8]) -> Result<()> {
     let mut file = File::create_new(target)?;
     if let Err(error) = file.write_all(jpeg) {
         drop(file);

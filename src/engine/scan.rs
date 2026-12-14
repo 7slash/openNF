@@ -9,7 +9,9 @@ use chrono::{DateTime, Local, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::{Catalog, Library, ScanOptions, checksums, encode, identity, source_name, sources};
-use crate::media::{clean_cached_exif, inspect, open_zip};
+use crate::media::{Kind, clean_cached_exif, inspect, open_zip};
+
+mod previews;
 
 #[derive(Debug, PartialEq)]
 struct Snapshot {
@@ -165,7 +167,7 @@ pub(super) fn run(
         progress,
         cache: previous
             .as_ref()
-            .filter(|s| s.previews && s.identity.is_some())
+            .filter(|s| s.previews && s.identity.is_some() && !s.relinked)
             .map(|s| s.id),
         original: &source,
         patterns,
@@ -236,16 +238,20 @@ pub(super) fn run(
     {
         catalog.name = alias;
     }
-    let obsolete = tx
-        .prepare(
-            "SELECT i.thumbnail FROM items i LEFT JOIN staged s ON i.path=s.path
-         WHERE i.catalog_id=? AND i.thumbnail IS NOT NULL AND i.thumbnail IS NOT s.thumbnail",
-        )?
-        .query_map([catalog.id], |row| row.get(0))?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
-    if let Some(previous) = &previous {
+    let obsolete = if let Some(previous) = &previous {
+        // A preview may have moved with its file or still be used by another hard link.
+        let obsolete = tx
+            .prepare(
+                "SELECT thumbnail FROM items WHERE catalog_id=? AND thumbnail IS NOT NULL
+                 EXCEPT SELECT thumbnail FROM staged WHERE thumbnail IS NOT NULL",
+            )?
+            .query_map([catalog.id], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
         super::reconcile::apply(&tx, catalog.id, previous.relinked)?;
-    }
+        obsolete
+    } else {
+        Vec::new()
+    };
     tx.execute(
         "INSERT INTO items(catalog_id,path,folder,archived,size,modified,nanos,created,thumbnail,details,
             file_key,checksum,finder_tags,finder_color)
@@ -350,6 +356,23 @@ struct Entry {
     finder_color: u8,
 }
 
+impl Entry {
+    fn from_metadata(path: &Path, meta: &Metadata, original: &Metadata) -> Self {
+        let modified = meta.modified().ok().map(DateTime::<Utc>::from);
+        Self {
+            folder: meta.is_dir(),
+            size: if meta.is_dir() { 0 } else { meta.len() },
+            modified: modified.map_or(0, |t| t.timestamp()),
+            nanos: modified.map_or(0, |t| t.timestamp_subsec_nanos()),
+            created: meta
+                .created()
+                .map_or(0, |t| DateTime::<Utc>::from(t).timestamp()),
+            key: identity::file_key(path, meta, original),
+            ..Self::default()
+        }
+    }
+}
+
 struct Scanner<'a> {
     library: &'a Library,
     db: &'a Connection,
@@ -409,7 +432,10 @@ impl Scanner<'_> {
         Ok(())
     }
 
-    fn walk(&mut self) -> Result<()> {
+    fn enumerate(
+        &mut self,
+        mut enqueue: impl FnMut(&mut Self, PathBuf, Entry) -> Result<()>,
+    ) -> Result<()> {
         let options = self.catalog.options;
         let mut stack = vec![(self.catalog.root.clone(), 1)];
         while let Some((dir, depth)) = stack.pop() {
@@ -466,25 +492,12 @@ impl Scanner<'_> {
                     }
                 }
 
-                let modified = meta.modified().ok().map(DateTime::<Utc>::from);
+                let mut entry = Entry::from_metadata(&path, &meta, self.original);
                 #[cfg(target_os = "macos")]
-                let (finder_tags, finder_color) =
-                    crate::platform::finder_tags(&path).unwrap_or_default();
-                #[cfg(not(target_os = "macos"))]
-                let (finder_tags, finder_color) = (String::new(), 0);
-                let mut entry = Entry {
-                    folder: meta.is_dir(),
-                    size: if meta.is_dir() { 0 } else { meta.len() },
-                    modified: modified.map_or(0, |t| t.timestamp()),
-                    nanos: modified.map_or(0, |t| t.timestamp_subsec_nanos()),
-                    created: meta
-                        .created()
-                        .map_or(0, |t| DateTime::<Utc>::from(t).timestamp()),
-                    key: identity::file_key(&path, &meta, self.original),
-                    finder_tags,
-                    finder_color,
-                    ..Entry::default()
-                };
+                {
+                    (entry.finder_tags, entry.finder_color) =
+                        crate::platform::finder_tags(&path).unwrap_or_default();
+                }
                 if options.checksums && meta.is_file() {
                     match checksums::hash(&path, &meta, self.cancel) {
                         Ok(value) => entry.checksum = Some(value),
@@ -494,8 +507,13 @@ impl Scanner<'_> {
                         }
                     }
                 }
-                if options.previews && meta.is_file() {
-                    (entry.thumbnail, entry.details) = self.preview(&path, relative, &entry)?;
+                if options.previews
+                    && meta.is_file()
+                    && crate::media::has_reader(&path)
+                    && !self.cached_preview(relative, &mut entry)?
+                {
+                    enqueue(self, path, entry)?;
+                    continue;
                 }
                 self.add(relative, &entry)?;
                 if options.max_depth.is_none_or(|max| depth < max) {
@@ -510,52 +528,46 @@ impl Scanner<'_> {
         Ok(())
     }
 
-    fn preview(
-        &self,
-        path: &Path,
-        relative: &Path,
-        entry: &Entry,
-    ) -> Result<(Option<String>, String)> {
-        if let Some(id) = self.cache
-            && entry.modified != 0
-        {
-            let cached = self
-                .db
-                .prepare_cached(
-                    "SELECT thumbnail,details FROM items WHERE catalog_id=? AND path=? AND size=?
-                 AND modified=? AND nanos=? AND created=? AND folder=0 AND archived=0
-                 AND file_key=? AND (? IS NULL OR checksum=?)",
-                )?
-                .query_row(
-                    params![
-                        id,
-                        encode(relative),
-                        entry.size,
-                        entry.modified,
-                        entry.nanos,
-                        entry.created,
-                        entry.key,
-                        entry.checksum,
-                        entry.checksum
-                    ],
-                    |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
-                )
-                .optional()?;
-            if let Some((thumbnail, details)) = cached
-                && thumbnail
-                    .as_ref()
-                    .is_none_or(|name| self.library.thumbnail(name).is_some_and(|p| p.is_file()))
+    fn cached_preview(&self, relative: &Path, entry: &mut Entry) -> Result<bool> {
+        let Some(id) = self.cache else {
+            return Ok(false);
+        };
+        if entry.modified == 0 || entry.key.is_none() {
+            return Ok(false);
+        }
+        // File identity survives a parent rename. The reader depends on the
+        // extension, so never carry a preview from one format to another.
+        let mut statement = self.db.prepare_cached(
+            "SELECT path,thumbnail,details FROM items WHERE catalog_id=? AND file_key=?
+             AND size=? AND modified=? AND nanos=? AND created=? AND folder=0 AND archived=0
+             AND (? IS NULL OR checksum=?)",
+        )?;
+        let mut rows = statement.query(params![
+            id,
+            entry.key,
+            entry.size,
+            entry.modified,
+            entry.nanos,
+            entry.created,
+            entry.checksum,
+            entry.checksum
+        ])?;
+        while let Some(row) = rows.next()? {
+            let old = super::decode(row.get(0)?);
+            if old.extension() != relative.extension() {
+                continue;
+            }
+            let thumbnail: Option<String> = row.get(1)?;
+            if thumbnail
+                .as_ref()
+                .is_none_or(|name| self.library.thumbnail(name).is_some_and(|p| p.is_file()))
             {
-                return Ok((thumbnail, clean_cached_exif(relative, details)));
+                entry.thumbnail = thumbnail;
+                entry.details = clean_cached_exif(relative, row.get(2)?);
+                return Ok(true);
             }
         }
-        let file = format!("{}.jpg", self.catalog.count);
-        let target = self.draft.dir.join(&file);
-        let details = inspect(path, &target);
-        let thumbnail = target
-            .is_file()
-            .then(|| format!("{}/{file}", self.draft.token));
-        Ok((thumbnail, details))
+        Ok(false)
     }
 
     fn add(&mut self, relative: &Path, entry: &Entry) -> Result<()> {
@@ -590,6 +602,7 @@ impl Scanner<'_> {
             return Ok(());
         };
         let options = self.catalog.options;
+        let mut last_folder = PathBuf::new();
         for index in 0..zip.len() {
             check_cancel(self.cancel)?;
             let Ok(file) = zip.by_index_raw(index) else {
@@ -625,6 +638,11 @@ impl Scanner<'_> {
                     break;
                 }
                 subpath.push(part);
+                // Consecutive members usually share parents. Each prefix of
+                // the last staged folder has already passed every filter.
+                if parts.peek().is_some() && last_folder.starts_with(&subpath) {
+                    continue;
+                }
                 if self.patterns.matches(&subpath) {
                     break;
                 }
@@ -650,6 +668,9 @@ impl Scanner<'_> {
                         ..Entry::default()
                     },
                 )?;
+                if folder {
+                    last_folder.clone_from(&subpath);
+                }
             }
         }
         Ok(())
