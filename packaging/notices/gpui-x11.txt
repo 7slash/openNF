@@ -1,0 +1,11 @@
+GPUI 0.3.0 credits the following sources for its X11 backend.
+The Apache License 2.0 is included with gpui_platform_linux.
+
+src/linux/x11/clipboard.rs adapts the X11 clipboard from Arboard.
+Copyright 2022 The Arboard contributors
+Apache-2.0 OR MIT
+https://github.com/1Password/arboard
+
+src/linux/x11/client.rs adapts the refresh rate calculation from winit 0.29.11.
+Apache-2.0
+https://docs.rs/winit/0.29.11/src/winit/platform_impl/linux/x11/monitor.rs.html#103-111

@@ -2,11 +2,13 @@
 """Collect the locked target's Cargo notices as UTF-8 text on stdout."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
+from xml.etree import ElementTree
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,9 +45,27 @@ UPSTREAM = {
 NESTED = {
     "regex-syntax": ["src/unicode_tables/LICENSE-UNICODE"],
     "tracing-core": ["src/spin/LICENSE"],
-    "wayland-protocols": ["protocols/COPYING"],
-    "wayland-protocols-plasma": ["plasma-wayland-protocols/LICENSES/*.txt"],
+    "wayland-client": ["wayland.xml"],
+    "wayland-protocols": ["protocols/COPYING", "protocols/**/*.xml"],
+    "wayland-protocols-plasma": ["plasma-wayland-protocols/LICENSES/*.txt",
+                                  "plasma-wayland-protocols/src/protocols/*.xml"],
+    "wayland-protocols-wlr": ["wlr-protocols/**/*.xml"],
     "freetype-sys": ["freetype2/LICENSE.TXT", "freetype2/docs/FTL.TXT", "freetype2/docs/GPLv2.TXT"],
+}
+# GPUI's file headers cite these revisions separately from its Apache license.
+TERMINAL = ("terminal-MIT.txt",
+            "https://github.com/microsoft/terminal/blob/1283c0f5b99a2961673249fa77c6b986efb5086c/LICENSE")
+SLUG = ("slug-MIT.txt",
+        "https://github.com/EricLengyel/Slug/blob/be3c13eb7d63f9e8aa5c583e42d92c374cb91d98/LICENSE-MIT")
+ISAHC = ("isahc-MIT.txt",
+         "https://github.com/sagebind/isahc/blob/5c533f1ef4d6bdf1fd291b5103c22110f41d0bf0/LICENSE")
+GPUI_NOTICES = {
+    "gpui": [TERMINAL],
+    "gpui_http_client": [ISAHC],
+    "gpui_platform_apple": [SLUG],
+    "gpui_platform_linux": [("gpui-x11.txt", "X11 backend credits")],
+    "gpui_renderer_wgpu": [SLUG, TERMINAL],
+    "gpui_renderer_d3d11": [SLUG, TERMINAL],
 }
 
 
@@ -84,7 +104,11 @@ def collect(package, extra):
     for path in sorted(paths):
         if not path.is_file() or path.is_symlink() or root not in path.resolve().parents:
             continue
-        body = path.read_text(encoding="utf-8")
+        if path.suffix == ".xml":
+            # Bindings are generated from protocols with their own notices.
+            body = ElementTree.parse(path).findtext("copyright", "").strip()
+        else:
+            body = path.read_text(encoding="utf-8")
         if not body.strip():
             continue
         files[path.relative_to(root).as_posix()] = body
@@ -96,6 +120,22 @@ def collect(package, extra):
             files[extra.name] = body
             found = True
     return files, found
+
+
+def embedded_notices(package, files):
+    name = package["name"]
+    if name == "gpui_platform_macos":
+        return "NOTICE" in files and "LICENSE-APACHE" in files
+    if name not in GPUI_NOTICES:
+        return True
+    if upstream_revision(package) != "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9":
+        return False
+    for filename, source in GPUI_NOTICES[name]:
+        body = (NOTICES / filename).read_text(encoding="utf-8")
+        if not body.strip():
+            return False
+        files[source] = body
+    return True
 
 
 def upstream_revision(package):
@@ -127,10 +167,16 @@ def supplement(package, files, standard):
     if "Apache-2.0" in re.split(r" OR |/", license_id) and " AND " not in license_id:
         files["Apache-2.0 terms from anyhow 1.0.105 / LICENSE-APACHE"] = standard["APACHE"]
         return True
-    if package["name"] == "seahash" and revision == "94b632aeac099031c373599313d5b5f0acbbaec0":
-        # A manifest's author list does not establish copyright ownership.
-        files["Declared package authors"] = "\n".join(package["authors"])
-        files["Reference MIT terms from anyhow 1.0.105 / LICENSE-MIT"] = standard["MIT"]
+    # The direct child of the SeaHash release added only the missing LICENSE.
+    # Reuse the local text only when it matches that upstream file byte for byte.
+    if (source == "https://gitlab.redox-os.org/redox-os/seahash"
+            and package["name"] == "seahash" and license_id == "MIT"
+            and revision == "94b632aeac099031c373599313d5b5f0acbbaec0"
+            and hashlib.sha256(standard["MIT"].encode("utf-8")).hexdigest()
+            == "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"):
+        fix = "3088c5c912b70b586d27bf553fbe964e025a2c89"
+        files[f"{source}/-/blob/{fix}/LICENSE"] = standard["MIT"]
+        return True
     return False
 
 
@@ -162,8 +208,10 @@ def main():
             output.append(f"Source archive  https://static.crates.io/crates/{name}/{label}.crate")
         if package["repository"]:
             output.append(package["repository"])
-        if not found:
-            output.append("REVIEW  Missing package license text")
+        embedded = embedded_notices(package, files)
+        if not found or not embedded:
+            output.append("REVIEW  Missing package license text" if not found
+                          else "REVIEW  Check embedded GPUI notices against this revision")
             if commit := upstream_revision(package):
                 output.append(f"Upstream revision  {commit}")
             missing.append(label)

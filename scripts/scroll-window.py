@@ -49,7 +49,7 @@ def build(work):
          "--filter-platform", host], cwd=ROOT))
     gpu = next(Path(p["manifest_path"]).parent for p in metadata["packages"]
                if p["name"] == "gpui_platform_apple")
-    for name in ["Cargo.toml", "Cargo.lock"]:
+    for name in ["Cargo.toml", "Cargo.lock", "build.rs"]:
         shutil.copy(ROOT / name, work)
     for name in ["vendor", "src", "assets"]:
         shutil.copytree(ROOT / name, work / name)

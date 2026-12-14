@@ -1,3 +1,32 @@
+# Local builds, package output and benchmark results
 /target/
 /dist/
+/frames.csv
+/THIRD-PARTY.txt
+__pycache__/
+*.py[cod]
+
+# Libraries and default exports can contain private paths and file contents.
+*.sqlite3
+*.sqlite3-*
+thumbnails/
+openNF.csv
+
+# Local configuration and signing material
+.env
+.env.*
+!.env.example
+.cargo/credentials
+.cargo/credentials.toml
+*.p8
+*.p12
+*.key
+*.pem
+*.provisionprofile
+*.mobileprovision
+
+# Desktop and editor metadata
 .DS_Store
+._*
+Thumbs.db
+xcuserdata/

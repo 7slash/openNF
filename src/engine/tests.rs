@@ -273,6 +273,30 @@ fn zip_members_are_virtual_and_safe() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn zip_members_keep_utf8_and_cp437_names() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut zip = ZipWriter::new(fs::File::create(f.root.join("files.zip"))?);
+    zip.start_file("旅行/photo.jpg", SimpleFileOptions::default())?;
+    zip.write_all(b"photo")?;
+    // In CP437, 0x82 represents é. This entry also uses Windows separators.
+    zip.start_file_with_options(SimpleFileOptions::default().name(b"caf\x82\\notes.txt"))?;
+    zip.write_all(b"notes")?;
+    zip.finish()?;
+
+    assert_eq!(f.scan()?.skipped, 0);
+    let items = f.library.items()?;
+    for path in ["files.zip/旅行/photo.jpg", "files.zip/café/notes.txt"] {
+        assert!(
+            items
+                .iter()
+                .any(|item| item.archived && item.path == Path::new(path)),
+            "Missing {path}"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn native_names_remain_distinct_and_symlinks_are_not_followed() -> Result<()> {

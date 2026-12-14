@@ -47,11 +47,10 @@ plutil -insert CFBundleVersion -string "${version%%[-+]*}" "$plist"
 packaging/macos-icon.sh assets/OpenNF.icon "$resources" "$plist"
 plutil -lint "$plist"
 
-if [[ -f THIRD_PARTY.md ]]; then
-    cp -X THIRD_PARTY.md "$resources/"
-fi
-if [[ -f scripts/notices.py ]]; then
-    python3 scripts/notices.py --target "$target" > "$resources/THIRD-PARTY.txt"
+cp -X THIRD_PARTY.md "$resources/"
+python3 scripts/notices.py --strict --target "$target" > "$resources/THIRD-PARTY.txt"
+if [[ -f LICENSE ]]; then
+    cp -X LICENSE "$resources/"
 fi
 
 codesign --force --sign - --timestamp=none "$app"

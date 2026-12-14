@@ -596,7 +596,11 @@ impl Scanner<'_> {
                 self.unreadable_contents(relative)?;
                 continue;
             };
-            let name = file.name().replace('\\', "/");
+            let Ok(name) = file.name() else {
+                self.unreadable_contents(relative)?;
+                continue;
+            };
+            let name = name.replace('\\', "/");
             let member = Path::new(name.trim_start_matches("./"));
             if file.is_symlink()
                 || name.contains('\0')
