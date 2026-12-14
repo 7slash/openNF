@@ -27,6 +27,17 @@ pub(super) fn hash(path: &Path, expected: &fs::Metadata, cancel: &AtomicBool) ->
     Ok(value)
 }
 
+// In-memory preview deduplication. This isn't a verification baseline:
+// only hash() checks that the file stayed unchanged throughout the read.
+pub(super) fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
+    #[cfg(target_os = "macos")]
+    let mut sha = native::Sha256::new();
+    #[cfg(not(target_os = "macos"))]
+    let mut sha = portable::Sha256::new();
+    sha.update(bytes);
+    sha.finish()
+}
+
 fn digest(reader: &mut impl Read, cancel: &AtomicBool) -> Result<String> {
     #[cfg(target_os = "macos")]
     let mut sha = native::Sha256::new();
@@ -73,9 +84,11 @@ mod native {
             state
         }
         pub(super) fn update(&mut self, bytes: &[u8]) {
-            // SAFETY: caller passes at most 64 KiB, borrowed throughout the call.
-            unsafe {
-                CC_SHA256_Update(self, bytes.as_ptr(), bytes.len() as u32);
+            for chunk in bytes.chunks(u32::MAX as usize) {
+                // SAFETY: each borrowed slice fits CommonCrypto's 32-bit count.
+                unsafe {
+                    CC_SHA256_Update(self, chunk.as_ptr(), chunk.len() as u32);
+                }
             }
         }
         pub(super) fn finish(mut self) -> [u8; 32] {
@@ -224,6 +237,7 @@ mod tests {
                 digest(&mut input.as_slice(), &AtomicBool::new(false))?,
                 expected
             );
+            assert_eq!(hex(digest_bytes(&input)), expected);
             let mut portable = portable::Sha256::new();
             for chunk in input.chunks(39) {
                 portable.update(chunk);

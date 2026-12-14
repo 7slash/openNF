@@ -45,6 +45,65 @@ The script compiles the layered icon, includes the [Apache 2.0 license](../LICEN
 
 Even a stripped executable can contain absolute build paths, including the builder’s home directory. For public releases, use a clean build environment or [remap source paths](https://doc.rust-lang.org/rustc/remap-source-paths.html), then inspect the final binary for private paths.
 
+## Measuring scans
+
+Run the [scan benchmark](../examples/scan_bench/main.rs) from the checkout root. Each command builds a release example, generates its own source and disposable libraries in the system temporary directory, and removes them on exit. It never starts the desktop app. The optional number sets the repetition count, which defaults to three.
+
+```sh
+cargo run --locked --release --example scan_bench -- 3
+cargo run --locked --release --example scan_bench -- 3 --backups
+```
+
+The [fixtures](../examples/scan_bench/fixtures.rs) are deterministic. The ordinary run needs about 1 GB of free space. Its 12 projects include 120 distinct 12, 24 and 36 megapixel JPEGs, 48 PNG, TIFF, BMP and PPM drawings, WAV audio, Office metadata packages, notes, code, SVG, CSV, binary files and ZIPs with nested members. Each project also has a hidden file. The run measures three operations separately.
+
+- **Fresh** scans into an empty library using the default options. Metadata, previews and ZIP indexing are on. Hidden files and verification checksums are off.
+- **Unchanged** refreshes that same snapshot without modifying the source.
+- **Renamed** refreshes after the parent folder of all 12 projects moves within the source.
+
+The **backups** run measures only a fresh scan. It needs about 5 GB and models five daily copies, with a different project edited each day. It uses separate files for all 840 images, including the unchanged copies. There are 224 distinct images. This measures how much work the scanner saves when a drive contains repeated content.
+
+Each timer covers a full `Library::scan` or `Library::refresh` call through database commit and cleanup. Creating the fixtures, opening the empty library and checking results are outside the timer. Each repetition gets a new database and preview directory. The filesystem cache can be warm. The benchmark checks counts, skipped entries, extracted metadata and ZIP coverage. It decodes all saved previews, checks their dimensions and counts distinct pixel buffers.
+
+Compare medians for the same operation on the same machine and storage. Run one build or benchmark at a time. Divide the old median by the new median to get the speedup.
+
+To compare with a revision that predates the benchmark, export it to a temporary directory and copy just the example. Keep its build output separate. Run the following in Bash from the checkout root.
+
+```bash
+(
+    set -euo pipefail
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+    git archive 3ce8484 | tar -x -C "$work"
+    mkdir -p "$work/examples"
+    cp -R examples/scan_bench "$work/examples/"
+    cd "$work"
+    export CARGO_TARGET_DIR="$work/target"
+    cargo run --locked --release --example scan_bench -- 3
+    cargo run --locked --release --example scan_bench -- 3 --backups
+)
+```
+
+### Example measurements
+
+These are release medians on a 10-core Apple M1 Pro with 16 GB of memory and local storage. The original scanner at `3ce8484` ran three times and the updated scanner ran five times, both under `nice -n 10`. All runs passed validation with zero skipped entries.
+
+| Operation | Entries | Original | Updated | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh, 168 distinct images | 1,093 | 20.681 s | 991.146 ms | 20.9× |
+| Fresh, five daily backups | 5,466 | 100.692 s | 1.855 s | 54.3× |
+| Refresh after moving the parent folder | 1,093 | 20.970 s | 19.222 ms | 1,091× |
+| Refresh without changes | 1,093 | 14.770 ms | 10.999 ms | 1.34× |
+
+The backup scan ranged from 1.814 to 2.110 seconds with the updated scanner. Repeated content and moves benefit most because the scanner can reuse previews. The distinct-image set still needs every decode. Expect different times with other media, cold storage, network volumes or checksums enabled.
+
+### How scanning works
+
+The scanner keeps SQLite and progress callbacks on the calling thread. Up to ten [scoped workers](https://doc.rust-lang.org/std/thread/fn.scope.html) inspect files with missing metadata or previews. The queue holds at most three jobs per worker, including completed results. All workers finish before the scan can publish or cancel its draft.
+
+On macOS, [ImageIO](https://developer.apple.com/documentation/imageio/cgimagesource) generates a scaled JPEG from the original after validating dimensions and orientation. The portable reader handles fallback. JPEG output can differ between encoders, including a one-pixel difference in rounding the shorter edge. The longest edge stays at most 640 pixels. Large input buffers and full-resolution decodes over 32 MiB each have a separate two-worker limit.
+
+During a scan, the engine can reuse rendering for matching raster formats and SHA-256 digests of identical input bytes. It compares images up to 16 MiB, limited to JPEG and PNG off macOS, and keeps up to 4,096 results in memory. It can [hard-link](https://doc.rust-lang.org/std/fs/fn.hard_link.html) the saved previews within the new draft. The original files are never linked or changed. Only the optional checksum scan records verification baselines. For refreshes, a [partial index](https://sqlite.org/partialindex.html) on file identity lets the scanner locate unchanged previews even if a folder moved. Opening an older library creates this index once.
+
 ## Scrolling and performance
 
 With **Smooth scrolling** enabled, openNF tracks initial contact and direction changes immediately. It samples a continuous gesture on display ticks, carrying the same velocity through finger lift into [system momentum](https://developer.apple.com/documentation/appkit/nsevent/momentumphase). About 30–35 ms of delivered movement is held in reserve to bridge gaps between input packets. The view stops at the distance the system supplied. Touching the trackpad again interrupts the glide.

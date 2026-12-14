@@ -203,6 +203,11 @@ impl Library {
                 }
             }
         }
+        // Create after migrating legacy libraries without file_key.
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS items_file_key ON items(catalog_id, file_key)
+             WHERE file_key IS NOT NULL AND folder=0 AND archived=0;",
+        )?;
         tx.commit()?;
         Ok(library)
     }

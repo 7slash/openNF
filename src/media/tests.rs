@@ -74,6 +74,58 @@ fn generates_bounded_offline_preview_without_overwriting_files() {
     assert!(image::open(scratch.target()).is_ok());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn native_jpeg_preview_checks_headers_scales_the_source_and_preserves_color() {
+    use crate::platform::{encode_rgb, jpeg_thumbnail};
+    let pixels = image::RgbImage::from_fn(1280, 640, |x, _| {
+        if x < 640 {
+            image::Rgb([220, 10, 20])
+        } else {
+            image::Rgb([20, 10, 220])
+        }
+    });
+    let original = encode_rgb(&pixels).unwrap();
+    assert!(jpeg_thumbnail(&original, (1280, 639), 1, 640).is_none());
+    assert!(jpeg_thumbnail(&original, pixels.dimensions(), 6, 640).is_none());
+    let preview = jpeg_thumbnail(&original, pixels.dimensions(), 1, 640).unwrap();
+    let thumb = image::load_from_memory(&preview).unwrap().into_rgb8();
+    assert_eq!(thumb.dimensions(), (640, 320));
+    assert!(thumb.get_pixel(100, 100)[0] > 180);
+    assert!(thumb.get_pixel(500, 100)[2] > 180);
+
+    let scratch = Scratch::new();
+    let path = scratch.write("large.jpg", &original);
+    inspect(&path, &path);
+    assert_eq!(fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn jpeg_preview_handles_long_headers_and_rejects_excessive_pixel_counts() {
+    let scratch = Scratch::new();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode_image(&image::RgbImage::new(16, 8))
+        .unwrap();
+    // Valid comment segments push the image header beyond the fast prefix.
+    let mut padded = jpeg[..2].to_vec();
+    for _ in 0..3 {
+        padded.extend([0xff, 0xfe, 0xff, 0xff]);
+        padded.resize(padded.len() + 65_533, b' ');
+    }
+    padded.extend(&jpeg[2..]);
+    let path = scratch.write("long.jpg", padded);
+    assert_eq!(inspect(&path, &scratch.target()), "Dimensions: 16 × 8");
+    assert_eq!(image::image_dimensions(scratch.target()).unwrap(), (16, 8));
+    fs::remove_file(scratch.target()).unwrap();
+
+    let frame = jpeg.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+    jpeg[frame + 5..frame + 9].copy_from_slice(&[0x20, 0, 0x20, 0]);
+    let path = scratch.write("oversize.jpg", jpeg);
+    assert_eq!(inspect(&path, &scratch.target()), "Dimensions: 8192 × 8192");
+    assert!(!scratch.target().exists());
+}
+
 #[test]
 fn reads_exif_and_rotates_preview() {
     use exif::{Field, In, Tag, Value, experimental::Writer};

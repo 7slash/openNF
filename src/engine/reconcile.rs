@@ -23,6 +23,21 @@ pub(super) const SCHEMA: &str = "
 /// storage class first allows swaps and cycles without colliding with native
 /// BLOB paths. The temporary paths are never visible outside this transaction.
 pub(super) fn apply(db: &Connection, catalog: i64, relinked: bool) -> Result<()> {
+    // A one-to-one match by native path and non-null identity rules out
+    // moves, departures and newly occupied paths. Metadata and contents can
+    // still change and are updated by the subsequent snapshot upsert.
+    if !relinked
+        && db.query_row(
+            "SELECT count(*)=(SELECT count(*) FROM staged) AND count(s.path)=count(*)
+         FROM items i LEFT JOIN staged s ON s.path=i.path AND s.file_key=i.file_key
+           AND s.folder=i.folder AND s.archived=i.archived
+         WHERE i.catalog_id=?",
+            [catalog],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(());
+    }
     db.execute_batch(
         "CREATE TEMP TABLE moves(id INTEGER PRIMARY KEY, path BLOB UNIQUE);
          CREATE TEMP TABLE departing(id INTEGER PRIMARY KEY);
@@ -75,6 +90,8 @@ pub(super) fn apply(db: &Connection, catalog: i64, relinked: bool) -> Result<()>
     )?;
     // Only retain local organization with evidence for a later match. No
     // extracted content or cached thumbnails survive through this table.
+    // Drive updates and restores from moves so a small refresh doesn't
+    // walk unrelated catalogs or the entire set of retained annotations.
     db.execute_batch(
         "INSERT INTO retained
          SELECT id,catalog_id,path,file_key,checksum,folder,archived,rating,favorite,tags,note FROM items
@@ -85,13 +102,14 @@ pub(super) fn apply(db: &Connection, catalog: i64, relinked: bool) -> Result<()>
          WHERE item_id IN (SELECT id FROM departing) AND item_id IN (SELECT id FROM retained);
          DELETE FROM items WHERE id IN (SELECT id FROM departing);
          UPDATE items SET path=CAST(id AS TEXT) WHERE id IN (SELECT id FROM moves);
-         UPDATE items SET path=moves.path FROM moves WHERE items.id=moves.id;
+         UPDATE items SET path=(SELECT path FROM moves WHERE id=items.id)
+         WHERE id IN (SELECT id FROM moves);
          INSERT INTO items(id,catalog_id,path,folder,archived,size,modified,nanos,created,
               thumbnail,details,file_key,checksum,finder_tags,finder_color,rating,favorite,tags,note)
          SELECT r.id,r.catalog_id,s.path,s.folder,s.archived,s.size,s.modified,s.nanos,s.created,
               s.thumbnail,s.details,s.file_key,s.checksum,s.finder_tags,s.finder_color,
               r.rating,r.favorite,r.tags,r.note
-         FROM retained r JOIN moves m ON m.id=r.id JOIN staged s ON s.path=m.path
+         FROM moves m CROSS JOIN retained r ON r.id=m.id JOIN staged s ON s.path=m.path
          WHERE NOT EXISTS(SELECT 1 FROM items WHERE catalog_id=r.catalog_id AND path=s.path);
          INSERT INTO members SELECT collection_id,item_id FROM retained_members
          WHERE item_id IN (SELECT id FROM moves) AND item_id IN (SELECT id FROM items);

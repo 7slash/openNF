@@ -61,7 +61,7 @@ Click the bookmark to save a query and its scope. A saved search reflects later 
 
 ## Development and feedback
 
-The [development guide](docs/development.md) covers tests, local packaging and scrolling benchmarks. When reporting a bug, include the app version, operating system, scan settings and steps to reproduce it with sample files. Remove private details from screenshots and logs. Keep real catalogs, thumbnails and CSV exports out of public issues.
+The [development guide](docs/development.md) covers tests, local packaging, [scan benchmarks](docs/development.md#measuring-scans) and scrolling benchmarks. When reporting a bug, include the app version, operating system, scan settings and steps to reproduce it with sample files. Remove private details from screenshots and logs. Keep real catalogs, thumbnails and CSV exports out of public issues.
 
 ## License and credits
 

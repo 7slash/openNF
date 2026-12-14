@@ -190,6 +190,193 @@ fn canceled_and_empty_refresh_leave_previous_snapshot_and_cache_untouched() -> R
 }
 
 #[test]
+fn duplicate_images_share_rendering_but_keep_independent_catalog_entries() -> Result<()> {
+    let f = Fixture::new()?;
+    let first = f.root.join("first.png");
+    let copy = f.root.join("copy.png");
+    image::RgbImage::from_pixel(60, 40, image::Rgb([10, 20, 220])).save(&first)?;
+    fs::copy(&first, &copy)?;
+    // Even identical bytes must go through the reader for their declared format.
+    fs::copy(&first, f.root.join("wrong.jpg"))?;
+    let catalog = f.scan()?;
+    let items = f.library.items()?;
+    let find = |name: &str| items.iter().find(|i| i.path == Path::new(name)).unwrap();
+    let original = find("first.png");
+    let duplicate = find("copy.png");
+    assert_eq!(original.details, duplicate.details);
+    assert!(original.checksum.is_none() && duplicate.checksum.is_none());
+    assert!(find("wrong.jpg").thumbnail.is_none());
+    let a = original.thumbnail.as_ref().unwrap();
+    let b = duplicate.thumbnail.as_ref().unwrap();
+    assert_eq!(fs::read(a)?, fs::read(b)?);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_ne!(a, b);
+        assert_eq!(a.metadata()?.ino(), b.metadata()?.ino());
+    }
+    f.library.annotate(duplicate.id, 5, true, "", "copy")?;
+    image::RgbImage::from_pixel(60, 40, image::Rgb([210, 0, 5])).save(&first)?;
+    f.library
+        .refresh(&catalog, &AtomicBool::new(false), |_, _| {})?;
+    let items = f.library.items()?;
+    let changed = items.iter().find(|i| i.id == original.id).unwrap();
+    let kept = items.iter().find(|i| i.id == duplicate.id).unwrap();
+    assert!(changed.note.is_empty());
+    assert_eq!(kept.note, "copy");
+    assert_eq!(kept.thumbnail.as_ref(), Some(b));
+    assert!(image::open(b)?.to_rgb8().get_pixel(0, 0)[2] > 180);
+    assert!(
+        image::open(changed.thumbnail.as_ref().unwrap())?
+            .to_rgb8()
+            .get_pixel(0, 0)[0]
+            > 180
+    );
+    Ok(())
+}
+
+#[test]
+fn canceling_queued_previews_discards_the_whole_draft_and_allows_retry() -> Result<()> {
+    use std::cell::Cell;
+
+    let f = Fixture::new()?;
+    let old = f.root.join("old.png");
+    image::RgbImage::new(5, 5).save(&old)?;
+    let catalog = f.scan()?;
+    let original = f.library.items()?.pop().unwrap().thumbnail.unwrap();
+    fs::remove_file(old)?;
+    // More misses than fit in the queue. No cache hits or folders can
+    // trigger the first callback before a new preview has been written.
+    for width in 10..58 {
+        image::RgbImage::new(width, 9).save(f.root.join(format!("{width}.png")))?;
+    }
+    let cancel = AtomicBool::new(false);
+    let canceled = f.library.refresh(&catalog, &cancel, |n, _| {
+        assert_eq!(n, 1);
+        cancel.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(canceled.unwrap_err().to_string(), "Scan cancelled");
+    assert_eq!(f.library.items()?[0].thumbnail.as_ref(), Some(&original));
+    assert!(original.is_file());
+    assert_eq!(fs::read_dir(f.library.dir.join("thumbnails"))?.count(), 1);
+
+    cancel.store(false, Ordering::Relaxed);
+    let completed = Cell::new(0);
+    let caller = std::thread::current().id();
+    let refreshed = f.library.refresh(&catalog, &cancel, |n, _| {
+        assert_eq!(std::thread::current().id(), caller);
+        assert_eq!(n, completed.replace(n) + 1);
+    })?;
+    assert_eq!((refreshed.count, completed.get()), (48, 48));
+    assert!(!original.exists());
+    for item in f.library.items()? {
+        let width = item
+            .path
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse::<u32>()?;
+        assert_eq!(item.details, format!("Dimensions: {width} × 9"));
+        assert_eq!(
+            image::image_dimensions(item.thumbnail.unwrap())?,
+            (width, 9)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn previews_follow_files_through_swaps_and_parent_renames() -> Result<()> {
+    let f = Fixture::new()?;
+    let album = f.root.join("album");
+    fs::create_dir(&album)?;
+    image::RgbImage::new(12, 7).save(album.join("left.png"))?;
+    image::RgbImage::new(9, 15).save(album.join("right.png"))?;
+    let catalog = f.scan()?;
+    let before = f.library.items()?;
+    fs::rename(album.join("left.png"), album.join("temp"))?;
+    fs::rename(album.join("right.png"), album.join("left.png"))?;
+    fs::rename(album.join("temp"), album.join("right.png"))?;
+    fs::rename(album, f.root.join("moved"))?;
+    f.library
+        .refresh(&catalog, &AtomicBool::new(false), |_, _| {})?;
+    let after = f.library.items()?;
+    for (from, to) in [
+        ("album/left.png", "moved/right.png"),
+        ("album/right.png", "moved/left.png"),
+    ] {
+        let old = before.iter().find(|i| i.path == Path::new(from)).unwrap();
+        let new = after.iter().find(|i| i.path == Path::new(to)).unwrap();
+        assert_eq!(new.id, old.id);
+        assert_eq!(new.details, old.details);
+        assert_eq!(new.thumbnail, old.thumbnail);
+        assert!(new.thumbnail.as_ref().unwrap().is_file());
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_preview_survives_until_its_last_path_changes_format() -> Result<()> {
+    let f = Fixture::new()?;
+    let first = f.root.join("first.png");
+    let second = f.root.join("second.png");
+    image::RgbImage::new(16, 9).save(&first)?;
+    f.scan()?;
+    let shared = f.library.items()?.pop().unwrap().thumbnail.unwrap();
+    fs::hard_link(&first, &second)?;
+    assert_eq!(f.scan()?.count, 2);
+    assert!(
+        f.library
+            .items()?
+            .iter()
+            .all(|i| i.thumbnail.as_ref() == Some(&shared))
+    );
+    fs::remove_file(first)?;
+    f.scan()?;
+    assert_eq!(f.library.items()?[0].thumbnail.as_ref(), Some(&shared));
+    assert!(shared.is_file());
+
+    fs::remove_file(&shared)?;
+    f.scan()?;
+    let repaired = f.library.items()?.pop().unwrap().thumbnail.unwrap();
+    assert!(repaired.is_file());
+    fs::rename(second, f.root.join("second.txt"))?;
+    f.scan()?;
+    let changed = f.library.items()?.pop().unwrap();
+    assert!(changed.thumbnail.is_none() && changed.details.is_empty());
+    assert!(!repaired.exists());
+    Ok(())
+}
+
+#[test]
+fn checksum_change_invalidates_a_renamed_preview_even_with_matching_timestamps() -> Result<()> {
+    let f = Fixture::new()?;
+    let path = f.root.join("before.txt");
+    fs::write(&path, "first")?;
+    let modified = fs::metadata(&path)?.modified()?;
+    let options = ScanOptions {
+        checksums: true,
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let catalog = f.library.scan(&f.root, options, &cancel, |_, _| {})?;
+    let original = f.library.items()?.pop().unwrap();
+    fs::write(&path, "later")?;
+    fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(modified)?;
+    fs::rename(path, f.root.join("after.txt"))?;
+    f.library.refresh(&catalog, &cancel, |_, _| {})?;
+    let current = f.library.items()?.pop().unwrap();
+    assert_eq!(current.id, original.id);
+    assert_ne!(current.checksum, original.checksum);
+    assert_eq!(current.details, "Excerpt: later");
+    Ok(())
+}
+
+#[test]
 fn depth_hidden_and_library_exclusions() -> Result<()> {
     let f = Fixture::new()?;
     let local = Library::open(&f.root.join("library"))?;
@@ -549,6 +736,7 @@ fn legacy_schema_preserves_annotations_and_requires_matching_source() -> Result<
     ] {
         db.execute_batch(&format!("ALTER TABLE catalogs DROP COLUMN {column}"))?;
     }
+    db.execute_batch("DROP INDEX items_file_key")?;
     for column in ["file_key", "checksum", "finder_tags", "finder_color"] {
         db.execute_batch(&format!("ALTER TABLE items DROP COLUMN {column}"))?;
     }
