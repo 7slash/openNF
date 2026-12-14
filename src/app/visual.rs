@@ -44,10 +44,39 @@ pub fn render_test(lib: Library, prefs: Settings, output: PathBuf) -> anyhow::Re
     }
     if let Ok(menu) = std::env::var("OPENNF_DIALOG") {
         handle.update(&mut cx, |s, w, cx| match menu.as_str() {
+            "finder" => s.command(Cmd::FinderTags, w, cx),
+            "report" => {
+                if let Some(c) = s.index.sources.first() {
+                    s.command(Cmd::Scope(Scope::Folder(c.id, PathBuf::new())), w, cx);
+                    s.command(Cmd::Verify, w, cx);
+                }
+            }
             "catalog" => {
                 if let Some(c) = s.index.sources.first() {
                     s.command(Cmd::Scope(Scope::Folder(c.id, PathBuf::new())), w, cx);
                     s.command(Cmd::CatalogInfo, w, cx);
+                }
+            }
+            "card" => {
+                if let Some(c) = s.index.sources.first() {
+                    s.command(Cmd::Scope(Scope::Folder(c.id, PathBuf::new())), w, cx);
+                    s.command(Cmd::Library(library::Action::Card), w, cx);
+                }
+            }
+            "scope" => s.command(Cmd::Searches(searches::Action::Choose), w, cx),
+            "save" => s.command(Cmd::Bookmark, w, cx),
+            "folder" => s.command(Cmd::Library(library::Action::New(String::new())), w, cx),
+            "verified" => s.command(Cmd::Scope(Scope::VerifiedCopies), w, cx),
+            "columns" => {
+                s.command(Cmd::Mode(Mode::List), w, cx);
+                s.list.choosing = true;
+                cx.notify();
+            }
+            "metadata" => s.command(Cmd::Metadata, w, cx),
+            "folder-more" => {
+                if let Some(c) = s.index.sources.first() {
+                    s.command(Cmd::Scope(Scope::Folder(c.id, PathBuf::new())), w, cx);
+                    s.command(Cmd::Show(Dialog::More), w, cx);
                 }
             }
             "filter" => s.command(Cmd::Show(Dialog::Filter), w, cx),

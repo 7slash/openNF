@@ -1,4 +1,18 @@
 use super::*;
+use opennf::browser::finder_label;
+
+fn label_color(color: u8) -> u32 {
+    match color {
+        1 => 0x9f9fa4,
+        2 => 0x65cd63,
+        3 => 0xbe81ed,
+        4 => 0x5898fb,
+        5 => 0xfbd451,
+        6 => 0xfa6366,
+        7 => 0xf8a246,
+        _ => FAINT,
+    }
+}
 
 fn preview(cache: &Entity<cache::Previews>, item: &Item, icon_size: f32) -> Div {
     let (key, _, color) = kind_style(item.kind);
@@ -40,24 +54,6 @@ fn meta(key: impl Into<SharedString>, value: impl Into<SharedString>) -> Div {
                 .child(value),
         )
 }
-fn headers(width: f32) -> Vec<(Sort, f32)> {
-    let mut fields = vec![(Sort::Name, 0.)];
-    if width >= 570. {
-        fields.push((Sort::Kind, 95.));
-    }
-    fields.push((Sort::Size, 83.));
-    if width >= 440. {
-        fields.push((Sort::Modified, 120.));
-    }
-    if width >= 700. {
-        fields.push((Sort::Rating, 84.));
-    }
-    if width >= 875. {
-        fields.push((Sort::Created, 118.));
-    }
-    fields
-}
-
 const LIST_ICON: f32 = 23.;
 const COLUMN_ICON: f32 = 20.;
 fn detail_width(compact: bool) -> f32 {
@@ -178,12 +174,18 @@ impl Workspace {
         } else {
             self.step(pos);
             if event.click_count() == 2 && self.query.is_none() {
-                self.open(false, cx);
+                self.command(Cmd::Open, w, cx);
             }
         }
         cx.notify();
     }
-    fn list_row(&self, pos: usize, width: f32, detail: bool, cx: &Cx) -> Stateful<Div> {
+    fn list_row(
+        &self,
+        pos: usize,
+        headers: &[(Sort, f32)],
+        detail: bool,
+        cx: &Cx,
+    ) -> Stateful<Div> {
         let item = &self.index.items[self.results[pos]];
         let selected = self.is_selected(pos);
         let title = name(item).into_owned();
@@ -251,7 +253,7 @@ impl Workspace {
                 .child(stars(item.rating))
                 .when(item.favorite, |e| e.child(glyph("loved", 15., RED)));
         } else {
-            for (sort, size) in headers(width) {
+            for &(sort, size) in headers {
                 let mut field = row()
                     .min_w_0()
                     .gap(px(7.))
@@ -259,6 +261,9 @@ impl Workspace {
                     .when(size > 0., |e| e.flex_none().w(px(size)));
                 field = match sort {
                     Sort::Name => field
+                        .when(self.browsing_folder(), |e| {
+                            e.child(self.disclosure(item, pos, cx))
+                        })
                         .child(
                             div()
                                 .size(px(LIST_ICON))
@@ -275,15 +280,7 @@ impl Workspace {
                         .when(item.archived, |e| e.child(glyph("archive", 13., GOLD)))
                         .when(item.favorite, |e| e.child(glyph("loved", 13., RED))),
                     Sort::Kind => field.child(label(item.kind.label(), 12., SOFT)),
-                    Sort::Size => field.child(label(
-                        if item.kind == Kind::Folder {
-                            "—".to_string()
-                        } else {
-                            byte_size(item.size)
-                        },
-                        12.,
-                        SOFT,
-                    )),
+                    Sort::Size => field.child(label(byte_size(item.size), 12., SOFT)),
                     Sort::Modified | Sort::Created => field.child(label(
                         date(
                             if sort == Sort::Modified {
@@ -297,7 +294,31 @@ impl Workspace {
                         SOFT,
                     )),
                     Sort::Rating => field.child(stars(item.rating)),
-                    _ => field,
+                    Sort::Extension => field.child(label(ext(item).into_owned(), 12., SOFT)),
+                    Sort::Catalog => field.child(label(
+                        self.index
+                            .source(item.catalog_id)
+                            .map(|c| c.name.clone())
+                            .unwrap_or_default(),
+                        12.,
+                        SOFT,
+                    )),
+                    Sort::Tags => field.child(label(item.tags.clone(), 12., SOFT)),
+                    Sort::Label => field.when(item.finder_color != 0, |e| {
+                        e.child(dot(label_color(item.finder_color))).child(label(
+                            finder_label(item.finder_color),
+                            12.,
+                            SOFT,
+                        ))
+                    }),
+                    Sort::Checksum => field.child(
+                        label(item.checksum.clone().unwrap_or_default(), 12., SOFT)
+                            .text_ellipsis_middle(),
+                    ),
+                    Sort::Path => field.child(
+                        label(item.path.to_string_lossy().into_owned(), 12., SOFT)
+                            .text_ellipsis_middle(),
+                    ),
                 };
                 body = body.child(field);
             }
@@ -618,38 +639,13 @@ impl Workspace {
             Mode::List | Mode::Details => {
                 let detail = self.mode == Mode::Details;
                 let mut base = col().flex_1().min_h_0().w_full();
+                let headers = if detail {
+                    Vec::new()
+                } else {
+                    self.list.headers(width)
+                };
                 if !detail {
-                    let mut header = row()
-                        .flex_none()
-                        .w_full()
-                        .h(px(30.))
-                        .px(px(15.))
-                        .gap(px(10.))
-                        .bg(rgb(0x24252a))
-                        .border_b_1()
-                        .border_color(rgb(LINE));
-                    for (sort, w) in headers(width) {
-                        let active = sort == self.sort;
-                        header = header.child(
-                            row()
-                                .id(sort.label())
-                                .cursor_pointer()
-                                .h_full()
-                                .gap(px(5.))
-                                .when(w == 0., |e| e.flex_1())
-                                .when(w > 0., |e| e.w(px(w)).flex_none())
-                                .child(bold(sort.label(), 11.5, if active { ACCENT } else { SOFT }))
-                                .when(active, |e| {
-                                    e.child(glyph(
-                                        if self.desc { "down" } else { "up" },
-                                        11.,
-                                        ACCENT,
-                                    ))
-                                })
-                                .on_click(click(Cmd::Sort(sort), cx)),
-                        );
-                    }
-                    base = base.child(header);
+                    base = base.child(self.list_header(&headers, width, cx));
                 }
                 let list = uniform_list(
                     if detail {
@@ -660,7 +656,7 @@ impl Workspace {
                     self.results.len(),
                     cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
                         range
-                            .map(|pos| s.list_row(pos, width, detail, cx))
+                            .map(|pos| s.list_row(pos, &headers, detail, cx))
                             .collect::<Vec<_>>()
                     }),
                 )
@@ -907,7 +903,11 @@ impl Workspace {
             .child(meta(
                 "Size",
                 if item.kind == Kind::Folder {
-                    item_count(self.index.children(item.catalog_id, &item.path).len())
+                    format!(
+                        "{}  ·  {}",
+                        byte_size(item.size),
+                        item_count(self.index.children(item.catalog_id, &item.path).len())
+                    )
                 } else {
                     byte_size(item.size)
                 },
@@ -915,7 +915,72 @@ impl Workspace {
             .child(meta("Modified", date(item.modified, true)))
             .child(meta("Created", date(item.created, true)));
         if item.archived {
-            general = general.child(meta("Storage", "Inside ZIP archive"));
+            general = general.child(meta("Storage", "Inside archive"));
+        }
+        if let Some(hash) = &item.checksum {
+            let checksum = hash.clone();
+            general = general.child(
+                row()
+                    .gap(px(8.))
+                    .child(label("SHA-256", 12., FAINT).w(px(78.)).flex_none())
+                    .child(
+                        label(hash.clone(), 12., SOFT)
+                            .flex_1()
+                            .min_w_0()
+                            .text_ellipsis_middle(),
+                    )
+                    .child(
+                        icon_btn("copy-sha256", "copy", "Copy SHA-256", false)
+                            .debug_selector(|| "copy-sha256".into())
+                            .role(Role::Button)
+                            .aria_label("Copy SHA-256")
+                            .size(px(22.))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(checksum.clone()));
+                                s.flash("SHA-256 copied", cx);
+                            })),
+                    ),
+            );
+            if self.index.verified.contains(&self.results[self.selected]) {
+                general = general.child(
+                    row()
+                        .gap(px(8.))
+                        .child(label("Duplicates", 12., FAINT).w(px(78.)).flex_none())
+                        .child(
+                            label("Show matching files", 12., ACCENT)
+                                .id("show-verified-copies")
+                                .role(Role::Button)
+                                .aria_label("Show files with this SHA-256")
+                                .debug_selector(|| "show-verified-copies".into())
+                                .cursor_pointer()
+                                .on_click(click(Cmd::Search(format!("hash:{hash}")), cx)),
+                        ),
+                );
+            }
+        }
+        if !item.archived
+            && (cfg!(target_os = "macos") || !item.finder_tags.is_empty() || item.finder_color != 0)
+        {
+            let mut finder = row()
+                .gap(px(8.))
+                .child(label("Finder label", 12., FAINT).w(px(78.)).flex_none())
+                .when(item.finder_color != 0, |e| {
+                    e.child(dot(label_color(item.finder_color)))
+                })
+                .child(label(finder_label(item.finder_color), 12., SOFT).flex_1());
+            if cfg!(target_os = "macos") && online {
+                finder = finder.child(
+                    icon_btn("edit-finder", "edit", "Edit Finder tags and color", false)
+                        .role(Role::Button)
+                        .aria_label("Edit Finder tags and color")
+                        .size(px(22.))
+                        .on_click(click(Cmd::FinderTags, cx)),
+                );
+            }
+            general = general.child(finder);
+            if !item.finder_tags.is_empty() {
+                general = general.child(meta("Finder tags", item.finder_tags.clone()));
+            }
         }
         for line in item.details.lines() {
             if let Some((k, v)) = line.split_once(": ") {
@@ -1079,4 +1144,52 @@ impl Workspace {
 
 fn item_count(n: usize) -> String {
     format!("{n} item{}", if n == 1 { "" } else { "s" })
+}
+
+#[cfg(all(test, feature = "visual-test", debug_assertions))]
+mod tests {
+    use super::{Cmd, Modifiers, ScanOptions, Scope};
+
+    #[gpui::test]
+    fn inspector_finds_matching_checksums_across_catalogs(cx: &mut gpui::TestAppContext) {
+        let (home, view, cx) = crate::app::tests::workspace(cx);
+        let backup = home.0.join("backup");
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::write(backup.join("renamed.txt"), b"one").unwrap();
+        std::fs::write(backup.join("other.txt"), b"two").unwrap();
+        view.update(cx, |app, cx| {
+            app.scan(
+                vec![home.0.join("source"), backup],
+                ScanOptions {
+                    checksums: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |app, w, cx| {
+            app.command(Cmd::Scope(Scope::VerifiedCopies), w, cx)
+        });
+        cx.run_until_parked();
+        let hash = view.read_with(cx, |s, _| {
+            assert_eq!(s.results.len(), 4);
+            s.current().unwrap().checksum.clone().unwrap()
+        });
+        for control in ["copy-sha256", "show-verified-copies"] {
+            let center = cx.debug_bounds(control).expect(control).center();
+            cx.simulate_click(center, Modifiers::none());
+            cx.run_until_parked();
+        }
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), hash);
+        view.read_with(cx, |s, _| {
+            assert_eq!(s.loc.search, format!("hash:{hash}"));
+            assert_eq!(s.loc.scope, Scope::All);
+            assert_eq!(s.results.len(), 2);
+            assert_ne!(
+                s.index.items[s.results[0]].catalog_id,
+                s.index.items[s.results[1]].catalog_id
+            );
+        });
+    }
 }

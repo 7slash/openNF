@@ -160,14 +160,15 @@ fn extracts_audio_properties_from_pcm() {
     assert!(!scratch.target().exists());
 }
 
+fn atom(name: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = ((8 + payload.len()) as u32).to_be_bytes().to_vec();
+    out.extend(name);
+    out.extend(payload);
+    out
+}
+
 #[test]
 fn reads_movie_headers_after_media_payload() {
-    fn atom(name: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-        let mut out = ((8 + payload.len()) as u32).to_be_bytes().to_vec();
-        out.extend(name);
-        out.extend(payload);
-        out
-    }
     let scratch = Scratch::new();
     let mut mvhd = [0; 100];
     mvhd[12..16].copy_from_slice(&1000_u32.to_be_bytes());
@@ -181,6 +182,93 @@ fn reads_movie_headers_after_media_payload() {
     movie.extend(atom(b"moov", &contents));
     let metadata = inspect(&scratch.write("clip.mov", movie), &scratch.target());
     assert_eq!(metadata, "Dimensions: 1920 × 1080\nDuration: 1:01");
+}
+
+#[cfg(target_os = "macos")]
+fn sample_movie(colors: &[[u8; 3]]) -> Vec<u8> {
+    // One chunk of original JPEG samples, each displayed for one second.
+    // https://developer.apple.com/documentation/quicktime-file-format/sample_table_atom
+    fn words(values: &[u32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_be_bytes())
+            .collect()
+    }
+    let count = colors.len() as u32;
+    let duration = 600 * count;
+    let mut sizes = vec![0, 0, count];
+    let mut payload = Vec::new();
+    for &color in colors {
+        let start = payload.len();
+        image::codecs::jpeg::JpegEncoder::new(&mut payload)
+            .encode_image(&image::RgbImage::from_pixel(80, 40, image::Rgb(color)))
+            .unwrap();
+        sizes.push((payload.len() - start) as u32);
+    }
+    let mut file = atom(b"ftyp", b"qt  \0\0\0\0qt  ");
+    let offset = file.len() as u32 + 8;
+    file.extend(atom(b"mdat", &payload));
+    let mut movie = [0; 25];
+    movie[3..6].copy_from_slice(&[600, duration, 1 << 16]);
+    movie[24] = 2;
+    let mut track = [0; 21];
+    track[0] = 7;
+    track[3] = 1;
+    track[5] = duration;
+    for header in [&mut movie[..], &mut track[..]] {
+        header[9] = 1 << 16;
+        header[13] = 1 << 16;
+        header[17] = 1 << 30;
+    }
+    track[18..20].copy_from_slice(&[80 << 16, 40 << 16]);
+    let mut sample = [0u8; 78];
+    sample[7] = 1;
+    sample[24..36].copy_from_slice(&words(&[(80 << 16) | 40, 72 << 16, 72 << 16]));
+    sample[41] = 1;
+    sample[74..].copy_from_slice(&[0, 24, 255, 255]);
+    let mut table = atom(b"stsd", &[words(&[0, 1]), atom(b"jpeg", &sample)].concat());
+    table.extend(atom(b"stts", &words(&[0, 1, count, 600])));
+    table.extend(atom(b"stsc", &words(&[0, 1, 1, count, 1])));
+    table.extend(atom(b"stsz", &words(&sizes)));
+    table.extend(atom(b"stco", &words(&[0, 1, offset])));
+    let refs = [words(&[0, 1]), atom(b"url ", &words(&[1]))].concat();
+    let mut info = atom(b"vmhd", &words(&[1, 0, 0]));
+    info.extend(atom(b"dinf", &atom(b"dref", &refs)));
+    info.extend(atom(b"stbl", &table));
+    let mut media = atom(b"mdhd", &words(&[0, 0, 0, 600, duration, 0]));
+    let mut handler = [0; 25];
+    handler[4..12].copy_from_slice(b"mhlrvide");
+    media.extend(atom(b"hdlr", &handler));
+    media.extend(atom(b"minf", &info));
+    let trak = [atom(b"tkhd", &words(&track)), atom(b"mdia", &media)].concat();
+    let moov = [atom(b"mvhd", &words(&movie)), atom(b"trak", &trak)].concat();
+    file.extend(atom(b"moov", &moov));
+    file
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn extracts_an_offline_movie_frame() {
+    let scratch = Scratch::new();
+    let path = scratch.write("clip.mov", sample_movie(&[[5, 20, 200]]));
+    inspect(&path, &scratch.target());
+    fs::remove_file(path).unwrap();
+    let pixels = image::open(scratch.target()).unwrap().to_rgb8();
+    assert_eq!(pixels.dimensions(), (80, 40));
+    assert!(pixels.get_pixel(40, 20)[2] > 150);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn movie_preview_skips_a_black_intro() {
+    let scratch = Scratch::new();
+    let mut colors = [[0; 3]; 10];
+    colors[2] = [14, 215, 26];
+    let path = scratch.write("clip.mov", sample_movie(&colors));
+    let details = inspect(&path, &scratch.target());
+    assert!(details.contains("Duration: 0:10"));
+    let pixels = image::open(scratch.target()).unwrap().to_rgb8();
+    assert!(pixels.get_pixel(40, 20)[1] > 150);
 }
 
 #[test]
@@ -210,14 +298,49 @@ fn reads_office_metadata_and_embedded_art() {
 #[test]
 fn reads_pdf_information_and_caps_plain_text_at_a_utf8_boundary() {
     let scratch = Scratch::new();
-    let pdf = scratch.write(
-        "work.pdf",
-        b"%PDF-1.6\n3 0 obj <</Title (Hello)/Author (Sam)>> endobj\ntrailer <</Info 3 0 R>>\n%%EOF",
-    );
-    assert_eq!(
-        inspect(&pdf, &scratch.target()),
-        "PDF version: 1.6\nTitle: Hello\nAuthor: Sam"
-    );
+    let mut data = b"%PDF-1.6\n".to_vec();
+    let mut offsets = vec![];
+    let drawing = "0 0 1 rg 0 0 100 200 re f\n";
+    for object in [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 1 /Kids [4 0 R] >>",
+        "<< /Title (Hello) /Author (Sam) >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 200] /Rotate 90 /Resources << >> /Contents 5 0 R >>",
+        &format!(
+            "<< /Length {} >>\nstream\n{drawing}endstream",
+            drawing.len()
+        ),
+    ] {
+        offsets.push(data.len());
+        writeln!(data, "{} 0 obj\n{object}\nendobj", offsets.len()).unwrap();
+    }
+    let xref = data.len();
+    writeln!(data, "xref\n0 6\n0000000000 65535 f ").unwrap();
+    for offset in offsets {
+        writeln!(data, "{offset:010} 00000 n ").unwrap();
+    }
+    writeln!(
+        data,
+        "trailer << /Size 6 /Root 1 0 R /Info 3 0 R >>\nstartxref\n{xref}\n%%EOF"
+    )
+    .unwrap();
+    let pdf = scratch.write("work.pdf", &data);
+    let information = "PDF version: 1.6\nTitle: Hello\nAuthor: Sam";
+    let details = inspect(&pdf, &scratch.target());
+    #[cfg(target_os = "macos")]
+    assert_eq!(details, format!("Pages: 1\n{information}"));
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(details, information);
+    #[cfg(target_os = "macos")]
+    {
+        inspect(&pdf, &pdf);
+        assert_eq!(fs::read(&pdf).unwrap(), data);
+        fs::remove_file(pdf).unwrap();
+        let pixels = image::open(scratch.target()).unwrap().to_rgb8();
+        assert_eq!(pixels.dimensions(), (640, 320));
+        let color = pixels.get_pixel(320, 160);
+        assert!(color[2] > 230 && color[0] < 20);
+    }
     let text = scratch.write("day.md", "🌎\n".repeat(500));
     let details = inspect(&text, &scratch.target());
     assert_eq!(details.lines().count(), 1);

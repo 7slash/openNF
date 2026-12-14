@@ -32,6 +32,8 @@ pub(super) fn defaults(prefs: &Settings) -> ScanOptions {
     let base = ScanOptions::default();
     let depth = prefs.get("scan_depth").parse().ok();
     ScanOptions {
+        checksums: prefs.get("scan_checksums") == "true",
+        auto_refresh: prefs.get("scan_mount") == "true",
         hidden: prefs.get("scan_hidden").parse().unwrap_or(base.hidden),
         previews: prefs.get("scan_previews").parse().unwrap_or(base.previews),
         archives: prefs.get("scan_archives").parse().unwrap_or(base.archives),
@@ -89,7 +91,7 @@ fn switch(
         .role(Role::Switch)
         .aria_description(hint)
         .aria_toggled(on.into())
-        .h(px(68.))
+        .h(px(if key.starts_with("scan_") { 54. } else { 68. }))
         .justify_between()
         .mx(px(-8.))
         .px(px(8.))
@@ -271,7 +273,7 @@ impl Workspace {
             .role(Role::Dialog)
             .aria_label("Settings")
             .w(px(630.))
-            .h(px(464.))
+            .h(px(532.))
             .tab_group()
             .occlude()
             .bg(rgb(BAR))
@@ -484,6 +486,24 @@ impl Workspace {
                 |s| &mut s.defaults.hidden,
                 cx,
             ))
+            .child(line())
+            .child(switch(
+                "SHA-256 checksums",
+                "Read file contents to verify copies and integrity.",
+                self.defaults.checksums,
+                "scan_checksums",
+                |s| &mut s.defaults.checksums,
+                cx,
+            ))
+            .child(line())
+            .child(switch(
+                "Refresh on mount",
+                "Refresh recognized drives when they reconnect.",
+                self.defaults.auto_refresh,
+                "scan_mount",
+                |s| &mut s.defaults.auto_refresh,
+                cx,
+            ))
     }
 
     fn reset_settings(&mut self, cx: &mut Cx) {
@@ -492,11 +512,13 @@ impl Workspace {
         if let Err(err) = self.prefs.db.execute(
             "DELETE FROM settings WHERE name IN (
                 'mode', 'sections', 'sidebar', 'inspector', 'smooth_scroll', 'zoom', 'grid_info',
-                'compact', 'sort', 'desc', 'scan_depth', 'scan_previews', 'scan_archives', 'scan_hidden'
+                'compact', 'sort', 'desc', 'scan_depth', 'scan_previews', 'scan_archives', 'scan_hidden','list_columns','list_widths','scan_checksums','scan_mount'
             )", []) {
             self.flash(format!("Could not reset settings. {err}"), cx);
             return;
         }
+        let expanded = !self.list.expanded.is_empty();
+        self.list = list::List::default();
         self.mode = Mode::default();
         self.return_mode = self.mode;
         self.collapsed = 0;
@@ -507,7 +529,7 @@ impl Workspace {
         self.grid_info = true;
         self.compact = false;
         self.defaults = ScanOptions::default();
-        if self.sort != Sort::default() || self.desc {
+        if expanded || self.sort != Sort::default() || self.desc {
             self.sort = Sort::default();
             self.desc = false;
             self.rebuild(self.current().map(|item| item.id), cx);
@@ -565,8 +587,12 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let home = Sandbox(path);
         let lib = Library::open(&home.0).unwrap();
-        let mut prefs = Settings::open(&home.0).unwrap();
-        prefs.toggle("kind:image").unwrap();
+        let prefs = Settings::open(&home.0).unwrap();
+        prefs
+            .db
+            .execute("INSERT INTO searches(query) VALUES('kind:image')", [])
+            .unwrap();
+        let prefs = Settings::open(&home.0).unwrap();
         prefs.set("unrelated", "untouched");
         let (view, cx) = cx.add_window_view(|w, cx| Workspace::new(lib, prefs, w, cx));
         cx.simulate_resize(size(px(870.), px(560.)));
@@ -616,7 +642,8 @@ mod tests {
                     hidden: true,
                     previews: false,
                     archives: false,
-                    max_depth: Some(2)
+                    max_depth: Some(2),
+                    ..Default::default()
                 }
             );
             assert_eq!(app.defaults, defaults(&saved));
@@ -643,7 +670,7 @@ mod tests {
         });
         let reopened = Settings::open(&home.0).unwrap();
         assert_eq!(defaults(&reopened), ScanOptions::default());
-        assert_eq!(reopened.saved, ["kind:image"]);
+        assert_eq!(reopened.saved[0].name, "kind:image");
         assert_eq!(reopened.get("unrelated"), "untouched");
         view.update_in(cx, |s, w, cx| s.command(Cmd::Settings, w, cx));
         cx.simulate_keystrokes("tab");

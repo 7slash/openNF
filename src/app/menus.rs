@@ -13,6 +13,14 @@ actions!(
         RenameCatalog,
         RelinkCatalog,
         RefreshCatalog,
+        RefreshAll,
+        VerifyCatalog,
+        CreateFolder,
+        OrganizeCatalog,
+        SearchCatalogs,
+        QuickLook,
+        OpenWith,
+        FinderTags,
         RemoveCatalog,
         StopScan,
         SaveSearch,
@@ -36,6 +44,7 @@ enum Browse {
     NewCollection,
     EmptyCollection,
     Filters,
+    Metadata,
     Sidebar,
     Inspector,
     Mode(Mode),
@@ -45,6 +54,7 @@ enum Browse {
     Favorites,
     Recent,
     Duplicates,
+    Verified,
 }
 
 #[derive(Action, Clone, Copy, Debug, PartialEq)]
@@ -110,6 +120,12 @@ impl Workspace {
                 None,
             ),
             KeyBinding::new(key("cmd-r", "ctrl-r"), RefreshCatalog, None),
+            KeyBinding::new(key("cmd-alt-r", "ctrl-alt-r"), RefreshAll, None),
+            KeyBinding::new(
+                key("cmd-alt-f", "ctrl-alt-f"),
+                SearchCatalogs,
+                Some("!TextField"),
+            ),
             KeyBinding::new(key("cmd-shift-i", "ctrl-shift-i"), CatalogInfo, None),
             KeyBinding::new(key("cmd-[", "alt-left"), GoBack, Some("!TextField")),
             KeyBinding::new(key("cmd-]", "alt-right"), GoForward, Some("!TextField")),
@@ -135,6 +151,7 @@ impl Workspace {
 
         if mac {
             cx.bind_keys([
+                KeyBinding::new("space", QuickLook, Some("!TextField")),
                 KeyBinding::new("cmd-h", W::Hide, None),
                 KeyBinding::new("cmd-alt-h", W::HideOthers, None),
             ]);
@@ -180,8 +197,10 @@ impl Workspace {
             sep(),
             item("Find…", Find),
             item("Filters…", B::Filters),
+            item("Filter by Metadata…", B::Metadata),
             item("Clear Search and Filters", ClearSearch),
-            item("Toggle Saved Search", SaveSearch),
+            item("Choose Search Catalogs…", SearchCatalogs),
+            item("Save or Edit Search…", SaveSearch),
         ]);
 
         let mut sorts: Vec<_> = Sort::ALL
@@ -222,22 +241,32 @@ impl Workspace {
         } else {
             "Show in File Manager"
         };
+        let mut files = vec![
+            item("Add Catalog…", AddCatalog),
+            item("New Collection…", B::NewCollection),
+            item("New Empty Collection…", B::EmptyCollection),
+            sep(),
+            item("Open", SingleItem::Open),
+        ];
+        if mac {
+            files.extend([
+                item("Quick Look", QuickLook),
+                item("Open With…", OpenWith),
+                item("Finder Tags and Color…", FinderTags),
+            ]);
+        }
+        files.extend([
+            item(reveal, SingleItem::Reveal),
+            item("Copy Paths", S::CopyPaths),
+            sep(),
+            item("Export Results as CSV…", ExportResults),
+            item("Export Selection as CSV…", S::Export),
+            sep(),
+            item("Close Window", CloseWindow),
+        ]);
         [
             Menu::new("openNF").items(app),
-            Menu::new("File").items([
-                item("Add Catalog…", AddCatalog),
-                item("New Collection…", B::NewCollection),
-                item("New Empty Collection…", B::EmptyCollection),
-                sep(),
-                item("Open", SingleItem::Open),
-                item(reveal, SingleItem::Reveal),
-                item("Copy Paths", S::CopyPaths),
-                sep(),
-                item("Export Results as CSV…", ExportResults),
-                item("Export Selection as CSV…", S::Export),
-                sep(),
-                item("Close Window", CloseWindow),
-            ]),
+            Menu::new("File").items(files),
             Menu::new("Edit").items(edit),
             Menu::new("View").items(view),
             Menu::new("Go").items([
@@ -250,11 +279,16 @@ impl Workspace {
                 item("Recent Files", B::Recent),
                 item("Favorites", B::Favorites),
                 item("Possible Duplicates", B::Duplicates),
+                item("Verified Duplicates", B::Verified),
             ]),
             Menu::new("Catalog").items([
+                item("New Catalog Folder…", CreateFolder),
                 item("Catalog Information…", CatalogInfo),
+                item("Organize Catalog…", OrganizeCatalog),
                 item("Refresh Catalog…", RefreshCatalog),
-                item("Cancel Scan", StopScan),
+                item("Refresh All Online", RefreshAll),
+                item("Verify Checksums…", VerifyCatalog),
+                item("Cancel Task", StopScan),
                 sep(),
                 item("Rename Catalog…", RenameCatalog),
                 item("Reconnect Catalog…", RelinkCatalog),
@@ -306,6 +340,7 @@ impl Workspace {
                 NewCollection => Cmd::NewCollection,
                 EmptyCollection => Cmd::EmptyCollection,
                 Filters => Cmd::Show(Dialog::Filter),
+                Metadata => Cmd::Metadata,
                 Sidebar => Cmd::Sidebar,
                 Inspector => Cmd::Inspector,
                 Mode(mode) => Cmd::Mode(mode),
@@ -315,9 +350,26 @@ impl Workspace {
                 Favorites => Cmd::Scope(Scope::Favorites),
                 Recent => Cmd::Scope(Scope::Recent),
                 Duplicates => Cmd::Scope(Scope::Copies),
+                Verified => Cmd::Scope(Scope::VerifiedCopies),
             };
             s.run_menu(cmd, w, cx);
         }));
+        root = root
+            .on_action(bound::<CreateFolder>(
+                Cmd::Library(library::Action::New(String::new())),
+                cx,
+            ))
+            .on_action(bound::<SearchCatalogs>(
+                Cmd::Searches(searches::Action::Choose),
+                cx,
+            ));
+        if !self.index.sources.is_empty()
+            && self.progress.is_none()
+            && !self.loading
+            && !self.history.busy
+        {
+            root = root.on_action(bound::<RefreshAll>(Cmd::RefreshAll, cx));
+        }
         if self.query.is_none() && !self.results.is_empty() {
             root = root
                 .on_action(bound::<input::SelectEverything>(Cmd::SelectAll, cx))
@@ -339,6 +391,12 @@ impl Workspace {
                     }));
             }
             if n == 1 {
+                if cfg!(target_os = "macos") && self.current().is_some_and(|i| !i.archived) {
+                    root = root
+                        .on_action(bound::<QuickLook>(Cmd::QuickLook, cx))
+                        .on_action(bound::<OpenWith>(Cmd::OpenWith, cx))
+                        .on_action(bound::<FinderTags>(Cmd::FinderTags, cx));
+                }
                 root = root.on_action(cx.listener(|s, action: &SingleItem, w, cx| {
                     let cmd = match action {
                         SingleItem::Open => Cmd::Open,
@@ -354,10 +412,15 @@ impl Workspace {
         if let Some(source) = self.source() {
             root = root
                 .on_action(bound::<CatalogInfo>(Cmd::CatalogInfo, cx))
+                .on_action(bound::<OrganizeCatalog>(
+                    Cmd::Library(library::Action::Card),
+                    cx,
+                ))
                 .on_action(bound::<GoUp>(Cmd::Up, cx));
             if self.progress.is_none() && !self.loading && !self.history.busy {
                 root = root
                     .on_action(bound::<RefreshCatalog>(Cmd::Refresh, cx))
+                    .on_action(bound::<VerifyCatalog>(Cmd::Verify, cx))
                     .on_action(bound::<RenameCatalog>(Cmd::RenameCatalog, cx))
                     .on_action(bound::<RelinkCatalog>(Cmd::RelinkCatalog, cx))
                     .on_action(bound::<RemoveCatalog>(
@@ -380,9 +443,10 @@ impl Workspace {
         .when(self.history.can_redo(), |e| {
             e.on_action(bound::<input::RedoEdit>(Cmd::RedoAnnotation, cx))
         })
-        .when(self.progress.is_some(), |e| {
-            e.on_action(bound::<StopScan>(Cmd::Cancel, cx))
-        })
+        .when(
+            self.progress.as_ref().is_some_and(|p| p.cancel.is_some()),
+            |e| e.on_action(bound::<StopScan>(Cmd::Cancel, cx)),
+        )
         .when(!self.past.is_empty(), |e| {
             e.on_action(bound::<GoBack>(Cmd::Back, cx))
         })

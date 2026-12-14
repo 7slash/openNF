@@ -1,7 +1,7 @@
 //! The search text is the source of truth. Presets can be bookmarked, edited
 //! from the keyboard, and restored by navigation without separate UI state.
 use super::*;
-use opennf::browser::search_terms;
+use opennf::browser::{top_level_terms, unwrap_alternatives};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Preset {
@@ -53,6 +53,7 @@ const FLAGS: &[Preset] = &[
     preset("is:favorite", "Favorites"),
     preset("is:untagged", "Untagged"),
     preset("is:duplicate", "Possible copies"),
+    preset("is:verified", "Verified copies"),
 ];
 const SUBFOLDERS: Preset = preset("", "Subfolders");
 
@@ -77,6 +78,7 @@ impl Preset {
     fn group(self) -> &'static str {
         match self.term {
             "is:online" | "is:offline" => "availability",
+            "is:duplicate" | "is:verified" => "duplicates",
             term if term.starts_with("is:") => term,
             term => term.split_once(':').map_or(term, |(group, _)| group),
         }
@@ -94,6 +96,7 @@ impl Preset {
             "is:favorite" => Some(("loved", RED)),
             "is:untagged" => Some(("tag", ACCENT)),
             "is:duplicate" => Some(("copy", SOFT)),
+            "is:verified" => Some(("check", GOOD)),
             "is:archived" => Some(("archive", GOLD)),
             "" => Some(("folder", ACCENT)),
             _ if self.group() == "rating" && self.term != "rating:0" => Some(("rated", GOLD)),
@@ -107,7 +110,11 @@ fn active(loc: &Location) -> Vec<Preset> {
     if loc.recursive && matches!(loc.scope, Scope::Folder(..)) {
         active.push(SUBFOLDERS);
     }
-    for p in search_terms(&loc.search).filter_map(Preset::parse) {
+    // A preset inside one alternative doesn't apply to the entire result.
+    if top_level_terms(&loc.search).any(|part| part == "OR") {
+        return active;
+    }
+    for p in top_level_terms(&loc.search).filter_map(Preset::parse) {
         if !active.contains(&p) {
             active.push(p);
         }
@@ -123,11 +130,19 @@ fn change(loc: &Location, toggle: Option<Preset>) -> Location {
         next.recursive = !loc.recursive;
         return next;
     }
+    if top_level_terms(&loc.search).any(|part| part == "OR") {
+        if let Some(p) = toggle {
+            next.search = format!("({}) {}", loc.search, p.term);
+        } else {
+            next.recursive = false;
+        }
+        return next;
+    }
     let remove = toggle.is_some_and(|p| active(loc).contains(&p));
     next.search.clear();
     let raw = loc.search.as_str();
     let mut start = 0;
-    for part in search_terms(raw) {
+    for part in top_level_terms(raw) {
         let Some(old) = Preset::parse(part) else {
             continue;
         };
@@ -165,6 +180,12 @@ fn change(loc: &Location, toggle: Option<Preset>) -> Location {
         }
     } else {
         next.recursive = false;
+    }
+    if start != 0 && (remove || toggle.is_none()) {
+        let inner = unwrap_alternatives(&next.search);
+        if inner.len() < next.search.len() {
+            next.search = inner.to_owned();
+        }
     }
     next
 }
@@ -234,6 +255,12 @@ impl Workspace {
             .gap(px(8.))
             .child(glyph("filter", 17., ACCENT))
             .child(bold("Filters", 15., TEXT))
+            .child(
+                button("metadata-filter", "Metadata…", "plus", false)
+                    .h(px(25.))
+                    .debug_selector(|| "metadata-filter".into())
+                    .on_click(click(Cmd::Metadata, cx)),
+            )
             .child(div().flex_1())
             .child(
                 row()
@@ -276,7 +303,8 @@ impl Workspace {
             ("Modified", MODIFIED),
             ("Size", SIZE),
             ("Source", SOURCE),
-            ("", FLAGS),
+            ("", &FLAGS[..2]),
+            ("", &FLAGS[2..]),
         ] {
             panel = panel.child(choices(title, options, &current, cx));
         }
@@ -407,6 +435,29 @@ mod tests {
     #[cfg(all(feature = "visual-test", debug_assertions))]
     use super::{Cmd, Dialog, Modifiers, px, size};
     use super::{FLAGS, Location, RATING, SOURCE, Scope, TYPES, active, change};
+
+    #[test]
+    fn filters_apply_to_all_alternatives_and_leave_inner_presets_alone() {
+        let original = Location {
+            search: r#"kind:image OR (kind:video is:offline name:"First (cut)")"#.into(),
+            ..Default::default()
+        };
+        assert!(active(&original).is_empty());
+        let filtered = change(&original, Some(FLAGS[2]));
+        assert_eq!(
+            filtered.search,
+            format!("({}) is:duplicate", original.search)
+        );
+        let verified = change(&filtered, Some(FLAGS[3]));
+        assert_eq!(active(&verified), [FLAGS[3]]);
+        assert_eq!(change(&verified, None), original);
+        let grouped = Location {
+            search: "(kind:image OR kind:video) (after:7d OR is:favorite)".into(),
+            ..Default::default()
+        };
+        let rated = change(&grouped, Some(RATING[1]));
+        assert_eq!(change(&rated, Some(RATING[1])), grouped);
+    }
 
     #[test]
     fn toggles_preserve_quoted_phrases_custom_fields_and_exclusions() {

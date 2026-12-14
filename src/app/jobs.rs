@@ -21,6 +21,23 @@ impl Drop for Query {
     }
 }
 
+pub(super) struct Scan {
+    pub root: PathBuf,
+    pub existing: Option<Catalog>,
+    pub options: ScanOptions,
+    pub exclusions: String,
+}
+impl Scan {
+    pub(super) fn refresh(c: &Catalog) -> Self {
+        Self {
+            root: c.root.clone(),
+            options: c.options,
+            exclusions: c.exclusions.clone(),
+            existing: Some(c.clone()),
+        }
+    }
+}
+
 impl Workspace {
     fn show_matches(&mut self, matches: Matches, reveal_selection: bool) {
         self.query = None;
@@ -42,7 +59,9 @@ impl Workspace {
         let (sort, desc) = (self.sort, self.desc);
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
-        let search = move || index.query(&loc, sort, desc, keep, &stop);
+        let expanded = self.expanded_folders();
+        let search =
+            move || index.query_with_folders(&loc, sort, desc, keep, &stop, expanded.as_deref());
         if self.index.items.len() <= 128 && self.loc.search.len() <= 256 {
             self.show_matches(search().unwrap(), offset.is_none());
             if let Some(offset) = offset {
@@ -135,17 +154,37 @@ impl Workspace {
             .filter(|_| navigate.is_none() && self.query.is_none())
             .map(|item| item.id);
         let selection = self.selection.clone().filter(|_| keep.is_some());
+        let expanded = self.expanded_folders();
+        let tree = expanded.clone();
         let previous = self.index.clone();
         let rows = self.results.clone();
         let job = cx.background_spawn(async move {
             if let Scope::Folder(id, path) = &mut location.scope
                 && !path.as_os_str().is_empty()
-                && !index.contains_folder(*id, path)
+                && let Some(parent) = path.parent()
+                && let Some(old) = previous
+                    .children(*id, parent)
+                    .iter()
+                    .map(|&row| &previous.items[row])
+                    .find(|item| item.path == *path)
+                && let Some(moved) = index.items.iter().find(|item| {
+                    item.id == old.id && item.catalog_id == *id && index.container(item)
+                })
             {
-                path.clear();
+                // Follow a rename by ID, even if another folder took its old name.
+                // If it was removed, keep the missing scope instead of searching
+                // the entire catalog and silently widening an active search.
+                path.clone_from(&moved.path);
             }
             let mut order = index
-                .query(&location, sort, desc, keep, &AtomicBool::new(false))
+                .query_with_folders(
+                    &location,
+                    sort,
+                    desc,
+                    keep,
+                    &AtomicBool::new(false),
+                    tree.as_deref(),
+                )
                 .unwrap();
             let selection = selection
                 .and_then(|selection| selection.remap(&previous, &rows, &index, &mut order));
@@ -158,6 +197,7 @@ impl Workspace {
                     || s.sort != sort
                     || s.desc != desc
                     || revision != s.selection_revision
+                    || expanded != s.expanded_folders()
                     || (navigate.is_some() && offset != s.viewport().offset())
                 {
                     s.prepare_snapshot(index, None, cx);
@@ -175,11 +215,23 @@ impl Workspace {
                 let old = std::mem::replace(&mut s.index, index);
                 let old_rows = std::mem::take(&mut s.results);
                 let history = std::mem::take(&mut s.history);
+                // A deliberate reconnect changes the baseline for this watch.
+                // Its first availability check isn't a fresh mount.
+                for c in &s.index.sources {
+                    if old
+                        .source(c.id)
+                        .is_some_and(|prev| prev.root != c.root || prev.identity != c.identity)
+                    {
+                        s.observed_sources.remove(&c.id);
+                        s.pending_mounts.remove(&c.id);
+                    }
+                }
                 cx.background_executor()
                     .spawn_with_priority(Priority::Low, async move {
                         drop((old, old_rows, history));
                     })
                     .detach();
+                s.prefs.tree.rebuild(&s.index.sources);
                 s.show_matches(order, !preserve_scroll);
                 s.selection = selection;
                 s.check_sources(cx);
@@ -190,6 +242,29 @@ impl Workspace {
     }
 
     pub(super) fn watch_sources(&self, cx: &mut Cx) {
+        #[cfg(all(target_os = "macos", not(test)))]
+        {
+            let events = opennf::platform::watch_volumes();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(750))
+                        .await;
+                    if this.upgrade().is_none() {
+                        break;
+                    }
+                    let changes = events.try_iter().collect::<Vec<_>>();
+                    if !changes.is_empty()
+                        && this
+                            .update(cx, |s, cx| s.volume_changes(&changes, cx))
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -203,7 +278,7 @@ impl Workspace {
         .detach();
     }
 
-    fn check_sources(&mut self, cx: &mut Cx) {
+    pub(super) fn check_sources(&mut self, cx: &mut Cx) {
         if self.checking || self.index.sources.is_empty() {
             return;
         }
@@ -214,34 +289,33 @@ impl Workspace {
             .background_executor()
             .spawn_with_priority(Priority::Low, async move {
                 // Never retain the full catalog while a network volume is slow.
-                let previous = index.online.clone();
-                let roots = index
-                    .sources
-                    .iter()
-                    .map(|c| (c.id, c.root.clone()))
-                    .collect::<Vec<_>>();
+                let sources = index.sources.clone();
                 drop(index);
-                let online = roots
+                sources
                     .into_iter()
-                    .filter_map(|(id, path)| path.is_dir().then_some(id))
-                    .collect::<HashSet<_>>();
-                (online != *previous).then_some(online)
+                    .filter(|c| c.is_online())
+                    .map(|c| c.id)
+                    .collect::<HashSet<_>>()
             });
         cx.spawn(async move |this, cx| {
             let online = job.await;
             let _ = this.update(cx, |s, cx| {
                 s.checking = false;
-                if !snapshot.ptr_eq(&Arc::downgrade(&s.index)) {
+                if std::mem::take(&mut s.recheck_mounts)
+                    || !snapshot.ptr_eq(&Arc::downgrade(&s.index))
+                {
                     s.check_sources(cx);
                     return;
                 }
-                if let Some(online) = online {
+                s.mounted(&online);
+                if online != *s.index.online {
                     Arc::make_mut(&mut s.index).online = Arc::new(online);
                     if s.loc.uses_availability() {
                         s.rebuild(s.current().map(|i| i.id), cx);
                     }
                     cx.notify();
                 }
+                s.start_pending_mounts(cx);
             });
         })
         .detach();
@@ -253,13 +327,10 @@ impl Workspace {
             return;
         }
         let Some(path) = paths.first() else { return };
-        let opts = self
-            .index
-            .sources
-            .iter()
-            .find(|s| &s.root == path)
-            .map(|s| s.options)
-            .unwrap_or(self.defaults);
+        let current = self.index.sources.iter().find(|s| &s.root == path);
+        let opts = current.map_or(self.defaults, |s| s.options);
+        let exclusions = current.map(|s| s.exclusions.clone()).unwrap_or_default();
+        self.fields[0].update(cx, |f, cx| f.set_text(exclusions, cx));
         self.dialog = Some(Dialog::Configure(paths, opts));
         cx.notify();
     }
@@ -289,7 +360,25 @@ impl Workspace {
     }
 
     pub(super) fn scan(&mut self, roots: Vec<PathBuf>, opts: ScanOptions, cx: &mut Cx) {
-        if roots.is_empty() {
+        let exclusions = self.fields[0].read(cx).text().trim().to_string();
+        let scans = roots
+            .into_iter()
+            .map(|root| {
+                let existing = self.index.sources.iter().find(|c| c.root == root).cloned();
+                Scan {
+                    root,
+                    existing,
+                    options: opts,
+                    exclusions: exclusions.clone(),
+                }
+            })
+            .collect();
+        self.run_scans(scans, false, cx)
+    }
+
+    pub(super) fn run_scans(&mut self, scans: Vec<Scan>, online_only: bool, cx: &mut Cx) {
+        if scans.is_empty() {
+            self.flash("No catalogs to refresh.", cx);
             return;
         }
         if self.progress.is_some() || self.loading {
@@ -299,34 +388,41 @@ impl Workspace {
         let lib = self.lib.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(None));
-        let updates = status.clone();
-        let active = cancel.clone();
-        self.progress = Some(Progress {
-            cancel: cancel.clone(),
-            status: (0, roots[0].display().to_string()),
-        });
+        self.track_progress(
+            "Scanning",
+            scans[0].root.display().to_string(),
+            cancel.clone(),
+            status.clone(),
+            cx,
+        );
         let initial_location = self.loc.clone();
         let initial_offset = self.viewport().offset();
         let initial_selection = self.selection_revision;
-        let total = roots.len();
+        let requested = scans.len();
         let job = cx
             .background_executor()
             .spawn_with_priority(Priority::Low, async move {
                 let mut completed = Vec::new();
                 let mut errors = Vec::new();
                 let mut done = 0;
-                for (n, root) in roots.iter().enumerate() {
+                let mut offline = 0;
+                for (n, scan) in scans.into_iter().enumerate() {
+                    let root = &scan.root;
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    let prefix = if total > 1 {
-                        format!("{}/{}  ·  ", n + 1, total)
+                    if online_only && scan.existing.as_ref().is_some_and(|c| !c.is_online()) {
+                        offline += 1;
+                        continue;
+                    }
+                    let prefix = if requested > 1 {
+                        format!("{}/{}  ·  ", n + 1, requested)
                     } else {
                         String::new()
                     };
                     *status.lock().unwrap() = Some((done, format!("{prefix}{}", root.display())));
                     let last = Cell::new(None::<Instant>);
-                    let result = lib.scan(root, opts, &cancel, |count, path| {
+                    let progress = |count: usize, path: &Path| {
                         if last
                             .get()
                             .is_some_and(|time| time.elapsed() < Duration::from_millis(100))
@@ -336,7 +432,20 @@ impl Workspace {
                         last.set(Some(Instant::now()));
                         *status.lock().unwrap() =
                             Some((done + count, format!("{prefix}{}", path.display())));
-                    });
+                    };
+                    let result = if let Some(mut c) = scan.existing {
+                        c.options = scan.options;
+                        c.exclusions = scan.exclusions;
+                        lib.refresh(&c, &cancel, progress)
+                    } else {
+                        lib.scan_with_exclusions(
+                            root,
+                            scan.options,
+                            &scan.exclusions,
+                            &cancel,
+                            progress,
+                        )
+                    };
                     match result {
                         Ok(catalog) => {
                             done += catalog.count;
@@ -346,8 +455,68 @@ impl Workspace {
                         Err(e) => errors.push(format!("{} — {e:#}", root.display())),
                     }
                 }
-                (completed, errors, cancel.load(Ordering::Relaxed))
+                (completed, errors, cancel.load(Ordering::Relaxed), offline)
             });
+        cx.spawn(async move |this, cx| {
+            let (completed, errors, cancelled, offline) = job.await;
+            let total = requested - offline;
+            let _ = this.update(cx, |s, cx| {
+                s.progress = None;
+                if s.quit_after_save {
+                    s.finish_close(cx);
+                    return;
+                }
+                let message = if total == 0 {
+                    "No matching drives are online. Reconnect a source and try again.".into()
+                } else if cancelled && completed.len() < total {
+                    format!(
+                        "Scan canceled. {} of {total} catalogs completed.",
+                        completed.len()
+                    )
+                } else if let Some(first) = errors.first() {
+                    format!("{} of {total} catalogs completed. {first}", completed.len())
+                } else {
+                    let items = completed.iter().map(|c| c.count).sum::<usize>();
+                    let skipped = completed.iter().map(|c| c.skipped).sum::<usize>();
+                    let title = if total == 1 {
+                        completed[0].name.clone()
+                    } else {
+                        format!("{total} catalogs")
+                    };
+                    if completed.iter().any(|s|s.options.auto_refresh && !s.can_auto_refresh()) {
+                        format!("{title}  ·  {items} items cataloged. Drives without persistent IDs need manual refresh.")
+                    } else {
+                        format!("{title}  ·  {items} items cataloged  ·  {skipped} skipped")
+                    }
+                };
+                s.flash(message, cx);
+                if let Some(last) = completed.last() {
+                    // Completing an import must not interrupt ongoing browsing.
+                    let untouched = !online_only
+                        && s.loc == initial_location
+                        && s.selection_revision == initial_selection
+                        && s.viewport().offset() == initial_offset;
+                    s.reload(untouched.then_some(last.id), cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn track_progress(
+        &mut self,
+        verb: &'static str,
+        path: String,
+        active: Arc<AtomicBool>,
+        updates: Arc<Mutex<Option<(usize, String)>>>,
+        cx: &mut Cx,
+    ) {
+        self.progress = Some(Progress {
+            verb,
+            cancel: Some(active.clone()),
+            status: (0, path),
+        });
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -358,7 +527,7 @@ impl Workspace {
                         let Some(progress) = s
                             .progress
                             .as_mut()
-                            .filter(|p| Arc::ptr_eq(&p.cancel, &active))
+                            .filter(|p| p.cancel.as_ref().is_some_and(|c| Arc::ptr_eq(c, &active)))
                         else {
                             return false;
                         };
@@ -377,45 +546,7 @@ impl Workspace {
             }
         })
         .detach();
-        cx.spawn(async move |this, cx| {
-            let (completed, errors, cancelled) = job.await;
-            let _ = this.update(cx, |s, cx| {
-                s.progress = None;
-                if s.quit_after_save {
-                    s.finish_close(cx);
-                    return;
-                }
-                let message = if cancelled && completed.len() < total {
-                    format!(
-                        "Scan canceled. {} of {total} catalogs completed.",
-                        completed.len()
-                    )
-                } else if let Some(first) = errors.first() {
-                    format!("{} of {total} catalogs completed. {first}", completed.len())
-                } else {
-                    let items = completed.iter().map(|c| c.count).sum::<usize>();
-                    let skipped = completed.iter().map(|c| c.skipped).sum::<usize>();
-                    let title = if total == 1 {
-                        completed[0].name.clone()
-                    } else {
-                        format!("{total} catalogs")
-                    };
-                    format!("{title}  ·  {items} items cataloged  ·  {skipped} skipped")
-                };
-                s.flash(message, cx);
-                if let Some(last) = completed.last() {
-                    // Completing an import must not interrupt ongoing browsing.
-                    let untouched = s.loc == initial_location
-                        && s.selection_revision == initial_selection
-                        && s.viewport().offset() == initial_offset;
-                    s.reload(untouched.then_some(last.id), cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
-
     pub(super) fn remove(&mut self, id: i64, cx: &mut Cx) {
         if self.progress.is_some() || self.loading || self.history.busy {
             self.flash("Wait for the current task to finish.", cx);
@@ -431,6 +562,19 @@ impl Workspace {
                     s.loading = false;
                     s.flash(e.to_string(), cx);
                     return;
+                }
+                if s.verification.as_ref().is_some_and(|r| r.catalog == id) {
+                    s.verification = None;
+                }
+                s.pending_mounts.remove(&id);
+                s.observed_sources.remove(&id);
+                s.prefs.tree.cards.remove(&id);
+                if let Err(e) = s
+                    .prefs
+                    .db
+                    .execute("DELETE FROM catalog_cards WHERE catalog=?", [id])
+                {
+                    s.flash(format!("Could not remove catalog notes. {e}"), cx);
                 }
                 s.past.clear();
                 s.next.clear();
@@ -485,7 +629,7 @@ pub(super) fn write_csv(path: &Path, index: &Index, rows: &[usize]) -> anyhow::R
     let mut out = BufWriter::new(File::create_new(path)?);
     writeln!(
         out,
-        "Catalog,Relative path,Kind,Bytes,Modified,Created,Archived,Rating,Favorite,Tags,Note,Metadata"
+        "Catalog,Relative path,Kind,Bytes,Modified,Created,Archived,Rating,Favorite,Tags,Note,Metadata,SHA-256,Finder Tags,Finder Color"
     )?;
     let n = rows.len();
     for &idx in rows {
@@ -496,7 +640,7 @@ pub(super) fn write_csv(path: &Path, index: &Index, rows: &[usize]) -> anyhow::R
             .name;
         writeln!(
             out,
-            "{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             cell(catalog),
             cell(&i.path.to_string_lossy()),
             i.kind.label(),
@@ -508,7 +652,10 @@ pub(super) fn write_csv(path: &Path, index: &Index, rows: &[usize]) -> anyhow::R
             i.favorite,
             cell(&i.tags),
             cell(&i.note),
-            cell(&i.details)
+            cell(&i.details),
+            cell(i.checksum.as_deref().unwrap_or("")),
+            cell(&i.finder_tags),
+            i.finder_color
         )?;
     }
     out.flush()?;

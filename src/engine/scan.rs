@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Local, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use super::{Catalog, Library, ScanOptions, encode, source_name};
+use super::{Catalog, Library, ScanOptions, checksums, encode, identity, source_name, sources};
 use crate::media::{clean_cached_exif, inspect, open_zip};
 
 #[derive(Debug, PartialEq)]
@@ -17,11 +17,14 @@ struct Snapshot {
     revision: i64,
     count: usize,
     previews: bool,
+    identity: Option<String>,
+    exclusions: String,
+    relinked: bool,
 }
 
 fn snapshot(db: &Connection, root: &Path) -> rusqlite::Result<Option<Snapshot>> {
     db.query_row(
-        "SELECT id, revision, item_count, previews FROM catalogs WHERE root=?",
+        "SELECT id, revision, item_count, previews, identity, exclusions, relinked FROM catalogs WHERE root=?",
         [encode(root)],
         |row| {
             Ok(Snapshot {
@@ -29,6 +32,9 @@ fn snapshot(db: &Connection, root: &Path) -> rusqlite::Result<Option<Snapshot>> 
                 revision: row.get(1)?,
                 count: row.get(2)?,
                 previews: row.get(3)?,
+                identity: row.get(4)?,
+                exclusions: row.get(5)?,
+                relinked: row.get(6)?,
             })
         },
     )
@@ -63,6 +69,8 @@ pub(super) fn run(
     library: &Library,
     root: &Path,
     options: ScanOptions,
+    exclusions: Option<&str>,
+    expected: Option<&Catalog>,
     cancel: &AtomicBool,
     progress: &dyn Fn(usize, &Path),
 ) -> Result<Catalog> {
@@ -79,6 +87,7 @@ pub(super) fn run(
         "Select a folder or mounted volume"
     );
     let root = root.canonicalize()?;
+    let volume = identity::scan_volume(&root)?;
     ensure!(
         !root.starts_with(&library.dir),
         "Choose a source outside the catalog database"
@@ -101,10 +110,36 @@ pub(super) fn run(
         "CREATE TEMP TABLE staged (
             path BLOB PRIMARY KEY, folder INTEGER, archived INTEGER,
             size INTEGER, modified INTEGER, nanos INTEGER, created INTEGER,
-            thumbnail TEXT, details TEXT
+            thumbnail TEXT, details TEXT, file_key TEXT, checksum TEXT,
+            finder_tags TEXT, finder_color INTEGER
          ) WITHOUT ROWID;",
     )?;
     let previous = snapshot(&staging, &root)?;
+    if let Some(expected) = expected {
+        ensure!(
+            previous.as_ref().is_some_and(|old| old.id == expected.id
+                && old.revision == expected.revision
+                && old.identity == expected.identity)
+                && expected.root == root,
+            "This catalog changed. Reload it before refreshing."
+        );
+    }
+    if let Some(old) = &previous {
+        if let Some(id) = &old.identity {
+            ensure!(
+                *id == volume.identity,
+                "This is a different drive or folder. Use Reconnect Catalog to review it first."
+            );
+        } else {
+            sources::check_legacy(&staging, old.id, &root, &library.dir)?;
+        }
+    }
+    let exclusions = exclusions
+        .or_else(|| previous.as_ref().map(|s| s.exclusions.as_str()))
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let patterns = Exclusions::new(&exclusions);
     let mut catalog = Catalog {
         id: 0,
         name: source_name(&root),
@@ -114,6 +149,12 @@ pub(super) fn run(
         count: 0,
         bytes: 0,
         skipped: 0,
+        identity: Some(volume.identity),
+        identity_conflict: false,
+        revision: previous.as_ref().map_or(1, |old| old.revision + 1),
+        capacity: volume.capacity,
+        available: volume.available,
+        exclusions,
     };
     Scanner {
         library,
@@ -122,7 +163,13 @@ pub(super) fn run(
         catalog: &mut catalog,
         cancel,
         progress,
-        cache: previous.as_ref().filter(|s| s.previews).map(|s| s.id),
+        cache: previous
+            .as_ref()
+            .filter(|s| s.previews && s.identity.is_some())
+            .map(|s| s.id),
+        original: &source,
+        patterns,
+        previous: previous.as_ref().map(|old| old.id),
     }
     .walk()?;
     check_cancel(cancel)?;
@@ -137,6 +184,10 @@ pub(super) fn run(
     ensure!(
         current.is_dir() && !is_link(&current),
         "Source changed during scan"
+    );
+    ensure!(
+        catalog.is_online(),
+        "The drive or folder changed during the scan."
     );
     #[cfg(unix)]
     {
@@ -155,16 +206,25 @@ pub(super) fn run(
     );
     catalog.scanned = Utc::now().timestamp();
     catalog.id = tx.query_row(
-        "INSERT INTO catalogs(root,scanned,item_count,bytes,skipped,hidden,previews,archives,max_depth)
-         VALUES(?,?,?,?,?,?,?,?,?)
+        "INSERT INTO catalogs(root,scanned,item_count,bytes,skipped,hidden,previews,archives,max_depth,
+            checksums,auto_refresh,exclusions,identity,capacity,available)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(root) DO UPDATE SET
-            revision=revision+1, scanned=excluded.scanned, item_count=excluded.item_count,
+            revision=revision+1, relinked=0, scanned=excluded.scanned, item_count=excluded.item_count,
             bytes=excluded.bytes, skipped=excluded.skipped, hidden=excluded.hidden,
-            previews=excluded.previews, archives=excluded.archives, max_depth=excluded.max_depth
+            previews=excluded.previews, archives=excluded.archives, max_depth=excluded.max_depth,
+            checksums=excluded.checksums, auto_refresh=excluded.auto_refresh, exclusions=excluded.exclusions,
+            identity=excluded.identity, capacity=excluded.capacity, available=excluded.available
          RETURNING id",
         params![encode(&catalog.root),catalog.scanned,catalog.count,catalog.bytes,catalog.skipped,
-                options.hidden,options.previews,options.archives,options.max_depth],
+                options.hidden,options.previews,options.archives,options.max_depth,options.checksums,
+                options.auto_refresh,catalog.exclusions,catalog.identity,catalog.capacity,catalog.available],
         |row| row.get(0),
+    )?;
+    catalog.identity_conflict = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM catalogs WHERE id<>? AND identity=?)",
+        params![catalog.id, catalog.identity],
+        |r| r.get(0),
     )?;
     if let Some(alias) = tx
         .query_row(
@@ -183,21 +243,23 @@ pub(super) fn run(
         )?
         .query_map([catalog.id], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<String>>>()?;
+    if let Some(previous) = &previous {
+        super::reconcile::apply(&tx, catalog.id, previous.relinked)?;
+    }
     tx.execute(
-        "DELETE FROM items WHERE catalog_id=? AND NOT EXISTS (SELECT 1 FROM staged WHERE path=items.path)",
-        [catalog.id],
-    )?;
-    // Keep item IDs and all user annotations for paths that still exist.
-    tx.execute(
-        "INSERT INTO items(catalog_id,path,folder,archived,size,modified,nanos,created,thumbnail,details)
-         SELECT ?,path,folder,archived,size,modified,nanos,created,thumbnail,details FROM staged WHERE true
+        "INSERT INTO items(catalog_id,path,folder,archived,size,modified,nanos,created,thumbnail,details,
+            file_key,checksum,finder_tags,finder_color)
+         SELECT ?,path,folder,archived,size,modified,nanos,created,thumbnail,details,
+            file_key,checksum,finder_tags,finder_color FROM staged WHERE true
          ON CONFLICT(catalog_id,path) DO UPDATE SET
             folder=excluded.folder, archived=excluded.archived, size=excluded.size,
             modified=excluded.modified, nanos=excluded.nanos, created=excluded.created,
-            thumbnail=excluded.thumbnail, details=excluded.details
-         WHERE (folder,archived,size,modified,nanos,created,thumbnail,details) IS NOT
+            thumbnail=excluded.thumbnail, details=excluded.details, file_key=excluded.file_key,
+            checksum=excluded.checksum, finder_tags=excluded.finder_tags, finder_color=excluded.finder_color
+         WHERE (folder,archived,size,modified,nanos,created,thumbnail,details,file_key,checksum,finder_tags,finder_color) IS NOT
                (excluded.folder,excluded.archived,excluded.size,excluded.modified,excluded.nanos,
-                excluded.created,excluded.thumbnail,excluded.details)",
+                excluded.created,excluded.thumbnail,excluded.details,excluded.file_key,excluded.checksum,
+                excluded.finder_tags,excluded.finder_color)",
         [catalog.id],
     )?;
     check_cancel(cancel)?;
@@ -205,6 +267,71 @@ pub(super) fn run(
     draft.committed = true;
     library.discard_thumbnails(obsolete);
     Ok(catalog)
+}
+
+/// A slash anchors the pattern to the catalog root. Other patterns apply
+/// to any basename, including intermediate directories inside archives.
+struct Exclusions(Vec<(bool, Vec<char>)>);
+
+impl Exclusions {
+    fn new(input: &str) -> Self {
+        Self(
+            input
+                .split([',', '\n'])
+                .filter_map(|s| {
+                    let s = s.trim().trim_end_matches('/');
+                    if s.is_empty() {
+                        return None;
+                    }
+                    Some((
+                        s.contains('/'),
+                        s.trim_start_matches('/').to_lowercase().chars().collect(),
+                    ))
+                })
+                .collect(),
+        )
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let text = path
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/")
+            .to_lowercase();
+        let text: Vec<char> = text.chars().collect();
+        let basename = text.iter().rposition(|&c| c == '/').map_or(0, |i| i + 1);
+        self.0.iter().any(|(anchored, pattern)| {
+            let name = if *anchored {
+                &text[..]
+            } else {
+                &text[basename..]
+            };
+            let (mut i, mut p, mut star) = (0, 0, None);
+            while i < name.len() {
+                match pattern.get(p) {
+                    Some('*') => {
+                        p += 1;
+                        star = Some((p, i));
+                    }
+                    Some(&c) if c == '?' || c == name[i] => {
+                        p += 1;
+                        i += 1;
+                    }
+                    _ => match star {
+                        Some((resume, n)) => {
+                            p = resume;
+                            i = n + 1;
+                            star = Some((p, i));
+                        }
+                        None => return false,
+                    },
+                }
+            }
+            pattern[p..].iter().all(|&c| c == '*')
+        })
+    }
 }
 
 #[derive(Default)]
@@ -217,6 +344,10 @@ struct Entry {
     created: i64,
     thumbnail: Option<String>,
     details: String,
+    key: Option<String>,
+    checksum: Option<String>,
+    finder_tags: String,
+    finder_color: u8,
 }
 
 struct Scanner<'a> {
@@ -227,9 +358,57 @@ struct Scanner<'a> {
     cancel: &'a AtomicBool,
     progress: &'a dyn Fn(usize, &Path),
     cache: Option<i64>,
+    previous: Option<i64>,
+    original: &'a Metadata,
+    patterns: Exclusions,
 }
 
 impl Scanner<'_> {
+    /// A transient permissions error must not turn into deletion of the old
+    /// subtree (and possibly years of annotations) on an automatic refresh.
+    fn inaccessible(&mut self, path: &Path) -> Result<()> {
+        if let Some(id) = self.previous {
+            let relative = path.strip_prefix(&self.catalog.root)?;
+            let indexed: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM items WHERE catalog_id=? AND path=?)",
+                params![id, encode(relative)],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                !indexed,
+                "Cannot read {}. Previous catalog kept.",
+                path.display()
+            );
+        }
+        self.catalog.skipped += 1;
+        Ok(())
+    }
+
+    /// An unreadable directory or ZIP only endangers a prior snapshot if
+    /// it originally had members. Test the native path prefix as a range
+    /// so a permanently unreadable directory doesn't block every refresh.
+    fn unreadable_contents(&mut self, relative: &Path) -> Result<()> {
+        if let Some(id) = self.previous {
+            let prefix = relative.join("");
+            let first = encode(&prefix);
+            let mut end = first.to_vec();
+            // The final separator ends in '/' on Unix or 0 on Windows.
+            *end.last_mut().unwrap() += 1;
+            let found: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM items WHERE catalog_id=? AND path>=? AND path<?)",
+                params![id, first, end],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                !found,
+                "Cannot read the contents of {}. Previous catalog kept.",
+                relative.display()
+            );
+        }
+        self.catalog.skipped += 1;
+        Ok(())
+    }
+
     fn walk(&mut self) -> Result<()> {
         let options = self.catalog.options;
         let mut stack = vec![(self.catalog.root.clone(), 1)];
@@ -239,13 +418,17 @@ impl Scanner<'_> {
                 Ok(children) => children,
                 Err(error) if depth == 1 => return Err(error).context("Cannot read source folder"),
                 Err(_) => {
-                    self.catalog.skipped += 1;
+                    self.unreadable_contents(dir.strip_prefix(&self.catalog.root)?)?;
                     continue;
                 }
             };
             for child in children {
                 check_cancel(self.cancel)?;
                 let Ok(child) = child else {
+                    ensure!(
+                        self.previous.is_none(),
+                        "Cannot read a folder entry. Previous catalog kept."
+                    );
                     self.catalog.skipped += 1;
                     continue;
                 };
@@ -253,12 +436,13 @@ impl Scanner<'_> {
                     continue;
                 }
                 let path = child.path();
-                if path == self.library.dir {
+                let relative = path.strip_prefix(&self.catalog.root)?;
+                if path == self.library.dir || self.patterns.matches(relative) {
                     continue;
                 }
                 // DirEntry::metadata does not follow symbolic links.
                 let Ok(meta) = child.metadata() else {
-                    self.catalog.skipped += 1;
+                    self.inaccessible(&path)?;
                     continue;
                 };
                 if is_link(&meta) || (!meta.is_dir() && !meta.is_file()) {
@@ -282,8 +466,12 @@ impl Scanner<'_> {
                     }
                 }
 
-                let relative = path.strip_prefix(&self.catalog.root)?;
                 let modified = meta.modified().ok().map(DateTime::<Utc>::from);
+                #[cfg(target_os = "macos")]
+                let (finder_tags, finder_color) =
+                    crate::platform::finder_tags(&path).unwrap_or_default();
+                #[cfg(not(target_os = "macos"))]
+                let (finder_tags, finder_color) = (String::new(), 0);
                 let mut entry = Entry {
                     folder: meta.is_dir(),
                     size: if meta.is_dir() { 0 } else { meta.len() },
@@ -292,17 +480,29 @@ impl Scanner<'_> {
                     created: meta
                         .created()
                         .map_or(0, |t| DateTime::<Utc>::from(t).timestamp()),
+                    key: identity::file_key(&path, &meta, self.original),
+                    finder_tags,
+                    finder_color,
                     ..Entry::default()
                 };
+                if options.checksums && meta.is_file() {
+                    match checksums::hash(&path, &meta, self.cancel) {
+                        Ok(value) => entry.checksum = Some(value),
+                        Err(_) => {
+                            check_cancel(self.cancel)?;
+                            self.inaccessible(&path)?;
+                        }
+                    }
+                }
                 if options.previews && meta.is_file() {
                     (entry.thumbnail, entry.details) = self.preview(&path, relative, &entry)?;
                 }
-                self.add(relative, entry)?;
+                self.add(relative, &entry)?;
                 if options.max_depth.is_none_or(|max| depth < max) {
                     if meta.is_dir() {
                         stack.push((path, depth + 1));
                     } else if options.archives && is_zip(&path) {
-                        self.archive(&path, relative, depth)?;
+                        self.archive(&path, relative, depth, entry.key.as_deref())?;
                     }
                 }
             }
@@ -323,7 +523,8 @@ impl Scanner<'_> {
                 .db
                 .prepare_cached(
                     "SELECT thumbnail,details FROM items WHERE catalog_id=? AND path=? AND size=?
-                 AND modified=? AND nanos=? AND created=? AND folder=0 AND archived=0",
+                 AND modified=? AND nanos=? AND created=? AND folder=0 AND archived=0
+                 AND file_key=? AND (? IS NULL OR checksum=?)",
                 )?
                 .query_row(
                     params![
@@ -332,7 +533,10 @@ impl Scanner<'_> {
                         entry.size,
                         entry.modified,
                         entry.nanos,
-                        entry.created
+                        entry.created,
+                        entry.key,
+                        entry.checksum,
+                        entry.checksum
                     ],
                     |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
                 )
@@ -354,13 +558,15 @@ impl Scanner<'_> {
         Ok((thumbnail, details))
     }
 
-    fn add(&mut self, relative: &Path, entry: Entry) -> Result<()> {
+    fn add(&mut self, relative: &Path, entry: &Entry) -> Result<()> {
         // ZIPs may contain directory records in addition to children with implied parents.
         let added = self.db.prepare_cached(
-            "INSERT INTO staged(path,folder,archived,size,modified,nanos,created,thumbnail,details)
-             VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO NOTHING"
+            "INSERT INTO staged(path,folder,archived,size,modified,nanos,created,thumbnail,details,
+                file_key,checksum,finder_tags,finder_color)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO NOTHING"
         )?.execute(params![encode(relative),entry.folder,entry.archived,entry.size,entry.modified,
-                            entry.nanos,entry.created,entry.thumbnail,entry.details])?;
+                            entry.nanos,entry.created,entry.thumbnail,entry.details,entry.key,
+                            entry.checksum,entry.finder_tags,entry.finder_color])?;
         if added != 0 {
             self.catalog.count += 1;
             if !entry.archived {
@@ -372,16 +578,22 @@ impl Scanner<'_> {
     }
 
     /// Read ZIP directory metadata, never decompress files or write member paths to disk.
-    fn archive(&mut self, path: &Path, relative: &Path, depth: usize) -> Result<()> {
+    fn archive(
+        &mut self,
+        path: &Path,
+        relative: &Path,
+        depth: usize,
+        key: Option<&str>,
+    ) -> Result<()> {
         let Ok(mut zip) = open_zip(path) else {
-            self.catalog.skipped += 1;
+            self.unreadable_contents(relative)?;
             return Ok(());
         };
         let options = self.catalog.options;
         for index in 0..zip.len() {
             check_cancel(self.cancel)?;
             let Ok(file) = zip.by_index_raw(index) else {
-                self.catalog.skipped += 1;
+                self.unreadable_contents(relative)?;
                 continue;
             };
             let name = file.name().replace('\\', "/");
@@ -409,6 +621,9 @@ impl Scanner<'_> {
                     break;
                 }
                 subpath.push(part);
+                if self.patterns.matches(&subpath) {
+                    break;
+                }
                 let folder = parts.peek().is_some() || file.is_dir();
                 let modified = if parts.peek().is_none() {
                     file.last_modified().and_then(zip_time).unwrap_or(0)
@@ -417,11 +632,17 @@ impl Scanner<'_> {
                 };
                 self.add(
                     &subpath,
-                    Entry {
+                    &Entry {
                         folder,
                         archived: true,
                         size: if folder { 0 } else { file.size() },
                         modified,
+                        key: key.map(|key| {
+                            format!(
+                                "{key}/{}",
+                                subpath.strip_prefix(relative).unwrap().display()
+                            )
+                        }),
                         ..Entry::default()
                     },
                 )?;

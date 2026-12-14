@@ -41,7 +41,7 @@ impl Workspace {
             return 0;
         }
         match group {
-            Group::Catalogs => self.index.sources.len().max(1),
+            Group::Catalogs => self.prefs.tree.rows.len().max(1),
             Group::Collections => self.index.collections.len(),
             Group::Searches => self.prefs.saved.len(),
             Group::Types => KINDS.len(),
@@ -79,6 +79,13 @@ impl Workspace {
             )),
             _ => None,
         };
+        if matches!(group, Group::Catalogs) {
+            header = header.child(
+                icon_btn("new-folder", "folder", "New catalog folder", false)
+                    .size(px(24.))
+                    .on_click(click(Cmd::Library(library::Action::New(String::new())), cx)),
+            );
+        }
         if let Some((id, tip, cmd)) = extra {
             header = header.child(
                 icon_btn(id, "plus", tip, false)
@@ -89,7 +96,7 @@ impl Workspace {
         header
     }
     fn navigation_count(&self) -> usize {
-        5 + 3
+        6 + 3
             + usize::from(!self.prefs.saved.is_empty())
             + usize::from(self.index.tag_count() != 0)
             + [
@@ -127,7 +134,7 @@ impl Workspace {
                 .child(bold("LIBRARY", 10.8, 0x969aa9))
                 .into_any_element();
         }
-        if n <= 4 {
+        if n <= 5 {
             let (key, title, scope, count, tip) = match n {
                 1 => (
                     "library",
@@ -150,6 +157,13 @@ impl Workspace {
                     data.favorites,
                     "Items marked as favorites",
                 ),
+                5 => (
+                    "check",
+                    "Verified Duplicates",
+                    Scope::VerifiedCopies,
+                    data.verified.len(),
+                    "Copies with matching SHA-256 checksums at the last scan",
+                ),
                 _ => (
                     "copy",
                     "Possible Duplicates",
@@ -167,11 +181,11 @@ impl Workspace {
                 .on_click(click(Cmd::Scope(scope), cx))
                 .into_any_element();
         }
-        if n == 5 {
+        if n == 6 {
             return self.section(Group::Catalogs, cx).into_any_element();
         }
-        n -= 6;
-        if data.sources.is_empty() && n == 0 && self.group_rows(Group::Catalogs) > 0 {
+        n -= 7;
+        if self.prefs.tree.rows.is_empty() && n == 0 && self.group_rows(Group::Catalogs) > 0 {
             return nav(
                 "add-source",
                 "drive",
@@ -183,7 +197,65 @@ impl Workspace {
             .into_any_element();
         }
         if n < self.group_rows(Group::Catalogs) {
-            let c = &data.sources[n];
+            let (depth, entry) = &self.prefs.tree.rows[n];
+            let inset = (*depth).min(6) as f32 * 10.;
+            let c = match entry {
+                library::Entry::Catalog(row) => &data.sources[*row],
+                library::Entry::Folder(path) => {
+                    let p = path.clone();
+                    let folded = self.prefs.tree.folders[path];
+                    let title = path.rsplit('/').next().unwrap_or(path).to_owned();
+                    return row()
+                        .pl(px(inset))
+                        .h(px(31.))
+                        .gap(px(2.))
+                        .child(
+                            icon_btn(
+                                ("fold", n),
+                                if folded { "next" } else { "down" },
+                                "Show or hide catalogs",
+                                false,
+                            )
+                            .size(px(21.))
+                            .on_click(click(
+                                Cmd::Library(library::Action::Toggle(path.clone())),
+                                cx,
+                            )),
+                        )
+                        .child(
+                            nav(("catalog-folder", n), "folder", title, ACCENT, false)
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(4.))
+                                .gap(px(6.))
+                                .on_click(click(
+                                    Cmd::Library(library::Action::Browse(path.clone())),
+                                    cx,
+                                ))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |s, _, w, cx| {
+                                        s.command(
+                                            Cmd::Library(library::Action::Edit(p.clone())),
+                                            w,
+                                            cx,
+                                        )
+                                    }),
+                                ),
+                        )
+                        .child(
+                            icon_btn(
+                                ("folder-edit", n),
+                                "more",
+                                "Edit folder or add subfolder",
+                                false,
+                            )
+                            .size(px(23.))
+                            .on_click(click(Cmd::Library(library::Action::Edit(path.clone())), cx)),
+                        )
+                        .into_any_element();
+                }
+            };
             let selected = self.source().is_some_and(|s| s.id == c.id);
             let online = data.online.contains(&c.id);
             let tip = format!(
@@ -191,6 +263,17 @@ impl Workspace {
                 c.root.display(),
                 if online { "Online" } else { "Offline" }
             );
+            let tip = if let Some(card) = self
+                .prefs
+                .tree
+                .cards
+                .get(&c.id)
+                .filter(|v| !v.location.is_empty())
+            {
+                format!("{tip}  ·  {}", card.location)
+            } else {
+                tip
+            };
             return nav(
                 ("source", c.id as usize),
                 "drive",
@@ -198,6 +281,7 @@ impl Workspace {
                 SOFT,
                 selected,
             )
+            .pl(px(10. + inset))
             .child(dot(if online { GOOD } else { FAINT }))
             .child(label(c.count.to_string(), 11.5, FAINT).flex_none())
             .tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())
@@ -234,14 +318,27 @@ impl Workspace {
             }
             if n <= self.group_rows(Group::Searches) {
                 let q = &self.prefs.saved[n - 1];
+                let id = q.id;
+                let hint = format!(
+                    "{}  ·  {}  ·  Right-click to edit",
+                    self.scope_title(&q.location.scope),
+                    q.location.search
+                );
                 return nav(
                     ("saved", n),
                     "bookmark",
-                    q.clone(),
+                    q.name.clone(),
                     SOFT,
-                    self.loc.scope == Scope::All && self.loc.search == *q,
+                    self.loc == q.location,
                 )
-                .on_click(click(Cmd::Search(q.clone()), cx))
+                .tooltip(move |_, cx| cx.new(|_| Tip(hint.clone())).into())
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |s, _, w, cx| {
+                        s.command(Cmd::Searches(searches::Action::Edit(id)), w, cx)
+                    }),
+                )
+                .on_click(click(Cmd::Searches(searches::Action::Recall(id)), cx))
                 .into_any_element();
             }
             n -= self.group_rows(Group::Searches) + 1;

@@ -103,6 +103,7 @@ fn switch_modes_and_search_without_invoking_shortcuts(cx: &mut TestAppContext) {
         assert_eq!(app.index.favorites, 0);
     });
     click(&view, cx, "save-search", Cmd::Bookmark);
+    cx.simulate_keystrokes("enter");
     cx.simulate_keystrokes("/");
     cx.update(|w, cx| assert!(view.read(cx).search.focus_handle(cx).is_focused(w)));
     cx.simulate_keystrokes("escape");
@@ -116,7 +117,8 @@ fn switch_modes_and_search_without_invoking_shortcuts(cx: &mut TestAppContext) {
     drop(view);
     let prefs = Settings::open(&home.0.join("db")).unwrap();
     assert_eq!(prefs.get("mode"), "list");
-    assert_eq!(prefs.saved, ["first"]);
+    assert_eq!(prefs.saved[0].name, "first");
+    assert_eq!(prefs.saved[0].location.search, "first");
 }
 
 #[gpui::test]
@@ -537,6 +539,7 @@ fn sidebar_sections_persist_and_coexist_with_saved_searches(cx: &mut TestAppCont
         s.command(Cmd::Search("first".into()), w, cx);
         s.command(Cmd::Bookmark, w, cx);
     });
+    cx.simulate_keystrokes("enter");
     if cfg!(debug_assertions) {
         for heading in ["CATALOGS", "COLLECTIONS", "FILE TYPES", "SAVED SEARCHES"] {
             let pos = cx.debug_bounds(heading).unwrap().center();

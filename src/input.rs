@@ -238,6 +238,12 @@ impl TextField {
         &self.line.text
     }
 
+    pub fn highlight(&mut self, cx: &mut Context<Self>) {
+        self.line.anchor = 0;
+        self.line.caret = self.line.text.len();
+        cx.notify();
+    }
+
     pub fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
         let text = single_line(&text);
         self.line = Line {

@@ -7,7 +7,8 @@ use std::ops::Range;
 pub(super) struct Selection {
     anchor: usize,
     range: Range<usize>,
-    toggled: HashSet<usize>,
+    // Drag and refresh snapshots can share even a large, sparse selection.
+    toggled: Arc<HashSet<usize>>,
     count: usize,
 }
 
@@ -55,7 +56,7 @@ impl Selection {
             anchor,
             count: range.len(),
             range,
-            toggled: HashSet::new(),
+            toggled: Arc::default(),
         }
     }
     fn contains(&self, pos: usize) -> bool {
@@ -70,8 +71,9 @@ impl Selection {
         } else {
             self.count += 1;
         }
-        if !self.toggled.remove(&pos) {
-            self.toggled.insert(pos);
+        let toggled = Arc::make_mut(&mut self.toggled);
+        if !toggled.remove(&pos) {
+            toggled.insert(pos);
         }
     }
     pub(super) fn positions(&self) -> impl Iterator<Item = usize> + '_ {
@@ -85,6 +87,48 @@ impl Selection {
                     .copied(),
             )
     }
+
+    fn rows(&self, results: &Arc<Vec<usize>>) -> Arc<Vec<usize>> {
+        if self.count == results.len() {
+            return results.clone();
+        }
+        let mut positions: Vec<usize> = self.positions().collect();
+        positions.sort_unstable();
+        Arc::new(positions.into_iter().map(|pos| results[pos]).collect())
+    }
+}
+
+/// Keep a matching index and result order while a worker expands the range.
+/// A refresh during the gesture cannot retarget a row to a different item.
+pub(super) struct DragSelection {
+    index: Arc<Index>,
+    results: Arc<Vec<usize>>,
+    selection: Selection,
+}
+
+impl DragSelection {
+    fn available(index: &Index, item: &Item) -> bool {
+        !item.archived
+            && index.online.contains(&item.catalog_id)
+            && index
+                .source(item.catalog_id)
+                .is_some_and(|s| s.identity.is_some())
+    }
+
+    pub(super) fn ids(self, cancel: &AtomicBool) -> anyhow::Result<Vec<i64>> {
+        let rows = self.selection.rows(&self.results);
+        let mut ids = Vec::with_capacity(rows.len());
+        for &idx in rows.iter() {
+            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Drag cancelled.");
+            let item = &self.index.items[idx];
+            anyhow::ensure!(
+                Self::available(&self.index, item),
+                "Select online originals from refreshed catalogs."
+            );
+            ids.push(item.id);
+        }
+        Ok(ids)
+    }
 }
 
 impl Workspace {
@@ -96,12 +140,7 @@ impl Workspace {
 
     pub(super) fn selected_rows(&self) -> Arc<Vec<usize>> {
         if let Some(selection) = &self.selection {
-            if selection.count == self.results.len() {
-                return self.results.clone();
-            }
-            let mut positions: Vec<usize> = selection.positions().collect();
-            positions.sort_unstable();
-            Arc::new(positions.into_iter().map(|pos| self.results[pos]).collect())
+            selection.rows(&self.results)
         } else {
             Arc::new(
                 self.results
@@ -152,7 +191,55 @@ impl Workspace {
         self.selection_revision += 1;
     }
 
-    pub(super) fn item_events(&self, element: Stateful<Div>, pos: usize, cx: &Cx) -> Stateful<Div> {
+    pub(super) fn item_events(
+        &self,
+        mut element: Stateful<Div>,
+        pos: usize,
+        cx: &Cx,
+    ) -> Stateful<Div> {
+        let item = &self.index.items[self.results[pos]];
+        let id = item.id;
+        // GPUI holds the pending mouse-down across paints by element ID.
+        // Reusing a row for a different item must not transfer that gesture.
+        if let Some(ElementId::NamedInteger(_, key)) = &mut element.interactivity().element_id {
+            *key = id as u64;
+        }
+        let element = if !item.archived
+            && self.index.online.contains(&item.catalog_id)
+            && self.query.is_none()
+        {
+            let workspace = cx.weak_entity();
+            let target = workspace.clone();
+            opennf::platform::drag_files(
+                element,
+                move |cx| {
+                    let view = workspace.upgrade()?;
+                    let s = view.read(cx);
+                    let drag = s.drag_selection(pos, id)?;
+                    let label = match drag.selection.count {
+                        1 => name(&s.index.items[s.results[pos]])
+                            .chars()
+                            .take(64)
+                            .collect(),
+                        n => format!("{n} items"),
+                    };
+                    let lib = s.lib.clone();
+                    Some((label, move |cancel: &AtomicBool| {
+                        let ids = drag.ids(cancel)?;
+                        let paths = lib.checked_drag_paths(&ids, cancel)?;
+                        Ok(paths
+                            .into_iter()
+                            .map(|(path, folder)| (shell_path(path), folder))
+                            .collect())
+                    }))
+                },
+                move |message, cx| {
+                    let _ = target.update(cx, |s, cx| s.flash(message, cx));
+                },
+            )
+        } else {
+            element
+        };
         element
             .on_mouse_down(
                 MouseButton::Right,
@@ -165,6 +252,27 @@ impl Workspace {
                 }),
             )
             .on_click(cx.listener(move |s, event, w, cx| s.choose_item(pos, event, w, cx)))
+    }
+
+    pub(super) fn drag_selection(&self, pos: usize, expected: i64) -> Option<DragSelection> {
+        let item = &self.index.items[*self.results.get(pos)?];
+        if self.query.is_some()
+            || item.id != expected
+            || !DragSelection::available(&self.index, item)
+        {
+            return None;
+        }
+        let selection = self
+            .selection
+            .as_ref()
+            .filter(|s| s.contains(pos))
+            .cloned()
+            .unwrap_or_else(|| Selection::between(pos, pos));
+        Some(DragSelection {
+            index: self.index.clone(),
+            results: self.results.clone(),
+            selection,
+        })
     }
 
     pub(super) fn copy_paths(&mut self, cx: &mut Cx) {
@@ -238,5 +346,10 @@ mod tests {
         s.toggle(124);
         assert_eq!(s.toggled.len(), 1);
         assert_eq!(s.count, 999_999);
+        let snapshot = s.clone();
+        assert!(std::sync::Arc::ptr_eq(&snapshot.toggled, &s.toggled));
+        s.toggle(124);
+        assert!(!snapshot.contains(124));
+        assert!(s.contains(124));
     }
 }

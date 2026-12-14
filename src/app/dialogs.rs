@@ -12,7 +12,7 @@ fn option(
         .w_full()
         .gap(px(9.))
         .px(px(9.))
-        .h(px(30.))
+        .h(px(29.))
         .rounded(px(5.))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(0x393c46)))
@@ -81,7 +81,7 @@ pub(super) fn actions(title: &'static str, cmd: Cmd, cx: &Cx) -> Div {
                 .on_click(click(cmd, cx)),
         )
 }
-fn field(title: &'static str, field: &Entity<TextField>) -> Div {
+pub(super) fn field(title: &'static str, field: &Entity<TextField>) -> Div {
     col().gap(px(7.)).child(bold(title, 12., SOFT)).child(
         row()
             .w_full()
@@ -166,10 +166,12 @@ impl Workspace {
                     })),
             );
         }
-        let hint = if batch {
-            "One catalog per folder. These options also apply to refreshes. Removed or excluded paths lose their annotations."
+        let hint = if opts.checksums && opts.auto_refresh {
+            "Each refresh on mount will replace the saved checksum baseline."
+        } else if batch {
+            "All selected folders will use these options, including exclusions."
         } else if updating {
-            "Refresh replaces the snapshot. Removed or excluded paths lose their annotations."
+            "Refresh updates this snapshot and its checksum baseline."
         } else {
             "The catalog stays on this computer. Original files stay in place."
         };
@@ -210,6 +212,9 @@ impl Workspace {
             },
             cx,
         )
+        .w(px(540.))
+        .gap(px(8.))
+        .p(px(16.))
         .child(source)
         .child(
             col()
@@ -238,7 +243,24 @@ impl Workspace {
             |o| o.hidden = !o.hidden,
             cx,
         ))
-        .child(line())
+        .child(check(
+            "SHA-256 checksums",
+            "Read file contents for duplicate matching and integrity checks.",
+            opts.checksums,
+            |o| o.checksums = !o.checksums,
+            cx,
+        ))
+        .child(check(
+            "Refresh on mount",
+            "Automatically rescan recognized drives while openNF is running.",
+            opts.auto_refresh,
+            |o| o.auto_refresh = !o.auto_refresh,
+            cx,
+        ))
+        .child(field(
+            "Exclude names or paths   ·   e.g.  *.tmp, Cache, build/*.log",
+            &self.fields[0],
+        ))
         .child(body(hint).text_size(px(12.)))
         .child(actions(
             if updating && !batch {
@@ -277,7 +299,14 @@ impl Workspace {
                 (format!("{key} Shift F"), "Filters"),
                 (format!("{key} 1 – 5"), "Switch views"),
                 (format!("{key} R"), "Refresh catalog"),
-                ("Space / I".into(), "Gallery / Inspector"),
+                (
+                    "Space / I".into(),
+                    if cfg!(target_os = "macos") {
+                        "Quick Look / Inspector"
+                    } else {
+                        "Gallery / Inspector"
+                    },
+                ),
                 (format!("{key} ,"), "Settings"),
             ],
         );
@@ -296,11 +325,11 @@ impl Workspace {
         modal("Shortcuts & search",cx).w(px(612.))
             .child(row().gap(px(20.)).child(browse).child(manage))
             .child(line()).child(bold("Search syntax",14.,TEXT))
-            .child(body("Combine words, put phrases in quotes and use a minus sign to exclude matches. Searches include subfolders. Bookmark a query to save it across all catalogs."))
+            .child(body("Use quotes for phrases, minus to exclude and OR for alternatives. Click the magnifier to choose catalogs. The bookmark saves your search and its scope."))
             .child(col().gap(px(5.)).bg(rgb(PANEL)).rounded(px(6.)).p(px(11.))
                 .child(label("kind:image   ext:jpg   rating:>=3   -tag:draft",13.,ACCENT))
                 .child(label("name:\"final mix\"   size:>10MB   after:30d",13.,ACCENT))
-                .child(label("catalog:Studio   path:Photos   is:offline",13.,ACCENT)))
+                .child(label("camera:Sony   captured:>=2025-01-01   OR   width:>4000",13.,ACCENT)))
             .child(row().justify_between()
                 .child(label(format!("{key} Shift P   ·   Find any action by name"),12.,SOFT))
                 .child(button("help-actions","All Actions","actions",false)
@@ -310,7 +339,15 @@ impl Workspace {
     fn navigation_menu(&self, more: bool, cx: &Cx) -> Div {
         let mut panel = menu();
         if more {
-            panel = panel.child(option("Add catalog…", "plus", Cmd::New, false, cx));
+            panel = panel
+                .child(option("Add catalog…", "plus", Cmd::New, false, cx))
+                .child(option(
+                    "Refresh all online",
+                    "refresh",
+                    Cmd::RefreshAll,
+                    false,
+                    cx,
+                ));
         }
         if let Scope::Collection(id) = self.loc.scope {
             panel = panel
@@ -335,6 +372,20 @@ impl Workspace {
                     "Catalog information…",
                     "drive",
                     Cmd::CatalogInfo,
+                    false,
+                    cx,
+                ))
+                .child(option(
+                    "Organize catalog…",
+                    "folder",
+                    Cmd::Library(library::Action::Card),
+                    false,
+                    cx,
+                ))
+                .child(option(
+                    "Verify checksums…",
+                    "search",
+                    Cmd::Verify,
                     false,
                     cx,
                 ))
@@ -511,6 +562,18 @@ impl Workspace {
                 ));
             }
             if !item.archived {
+                if cfg!(target_os = "macos") {
+                    m = m
+                        .child(option("Quick Look", "gallery", Cmd::QuickLook, false, cx))
+                        .child(option("Open With…", "open", Cmd::OpenWith, false, cx))
+                        .child(option(
+                            "Finder tags and color…",
+                            "tag",
+                            Cmd::FinderTags,
+                            false,
+                            cx,
+                        ));
+                }
                 m = m.child(option("Reveal original", "folder", Cmd::Reveal, false, cx));
             }
             m = m.child(option("Show in catalog", "drive", Cmd::Locate, false, cx));
@@ -622,6 +685,11 @@ impl Workspace {
         let panel = match d {
             Dialog::Configure(path, opts) => self.scan_dialog(&path, opts, cx),
             Dialog::Help => self.help(cx),
+            Dialog::Metadata(c) => self.criteria_panel(c, cx),
+            Dialog::Library(panel) => self.library_panel(panel, cx),
+            Dialog::Searches(panel) => self.search_panel(panel, cx),
+            Dialog::Verification => self.verification_panel(cx),
+            Dialog::FinderTags(_, color, _) => self.finder_panel(color, cx),
             Dialog::CatalogDetails => self.catalog_details(cx),
             Dialog::Relink(plan) => sources::relink_panel(&plan, cx),
             Dialog::RenameSource(_) => modal("Rename catalog", cx)
