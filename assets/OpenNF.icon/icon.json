@@ -1,0 +1,51 @@
+{
+  "fill": {
+    "automatic-gradient": "extended-srgb:0.10588,0.12941,0.21569,1.00000"
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "glass": false,
+          "image-name": "Highlights.svg",
+          "name": "Highlights"
+        },
+        {
+          "glass": false,
+          "image-name": "F.svg",
+          "name": "F"
+        },
+        {
+          "glass": false,
+          "image-name": "N.svg",
+          "name": "N"
+        },
+        {
+          "glass": false,
+          "image-name": "O.svg",
+          "name": "O"
+        },
+        {
+          "glass": false,
+          "image-name": "Recesses.svg",
+          "name": "Recesses"
+        }
+      ],
+      "name": "OpenNF",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.4
+      },
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

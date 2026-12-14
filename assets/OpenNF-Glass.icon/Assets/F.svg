@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128">
+<defs>
+<linearGradient id="right" x2=".85" y2=".6">
+      <stop stop-color="#768eff"/>
+      <stop offset="1" stop-color="#493ae1"/>
+    </linearGradient>
+</defs>
+<g transform="translate(64 64) scale(.92 1.062325) translate(-64 -64)">
+<path id="F" fill="url(#right)"
+          d="M64 64 112 40V53L77 70.5V79.5L112 62V75L77 92.5V105.5L64 112Z"/>
+</g>
+</svg>

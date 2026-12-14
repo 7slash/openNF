@@ -8,8 +8,6 @@
     <string>openNF</string>
     <key>CFBundleExecutable</key>
     <string>opennf</string>
-    <key>CFBundleIconFile</key>
-    <string>openNF.icns</string>
     <key>CFBundleIdentifier</key>
     <string>local.opennf.desktop</string>
     <key>CFBundleInfoDictionaryVersion</key>

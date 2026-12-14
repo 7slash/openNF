@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128">
+<defs>
+<linearGradient id="shaftLeft" gradientUnits="userSpaceOnUse" x1="42" y1="40" x2="50.8" y2="57.6">
+      <stop stop-color="#364fb3"/>
+      <stop offset="1" stop-color="#0a1034"/>
+    </linearGradient>
+<linearGradient id="shaftRight" gradientUnits="userSpaceOnUse" x1="86" y1="40" x2="77.2" y2="57.6">
+      <stop stop-color="#547fe2"/>
+      <stop offset="1" stop-color="#101847"/>
+    </linearGradient>
+<linearGradient id="diagonal" gradientUnits="userSpaceOnUse" x1="29" y1="46.5" x2="44.23" y2="36.35">
+      <stop stop-color="#507fe1"/>
+      <stop offset=".55" stop-color="#243e98"/>
+      <stop offset="1" stop-color="#0b123d"/>
+    </linearGradient>
+<linearGradient id="stem" gradientUnits="userSpaceOnUse" x1="29" y1="0" x2="51" y2="0">
+      <stop stop-color="#324cb6"/>
+      <stop offset="1" stop-color="#0d1649"/>
+    </linearGradient>
+<linearGradient id="slot" gradientUnits="userSpaceOnUse" x1="77" y1="79.5" x2="73.4" y2="72.3">
+      <stop stop-color="#5379db"/>
+      <stop offset=".55" stop-color="#273d96"/>
+      <stop offset="1" stop-color="#0d1444"/>
+    </linearGradient>
+<linearGradient id="baseSlot" gradientUnits="userSpaceOnUse" x1="77" y1="105.5" x2="71.8" y2="95.1">
+      <stop stop-color="#5379db"/>
+      <stop offset=".55" stop-color="#273d96"/>
+      <stop offset="1" stop-color="#0d1444"/>
+    </linearGradient>
+</defs>
+<g transform="translate(64 64) scale(.92 1.062325) translate(-64 -64)">
+<path fill="#202d70" d="M16 40 64 16 112 40V88L64 112 16 88Z"/>
+<path fill="url(#shaftLeft)" d="M42 40 64 29V51Z"/>
+<path fill="url(#shaftRight)" d="M64 29 86 40 64 51Z"/>
+<path fill="url(#diagonal)" d="M29 46.5 51 57.5V79.5Z"/>
+<path fill="url(#stem)" d="M29 72.5 51 105.5 29 94.5Z"/>
+<path fill="url(#slot)" d="M77 70.5 112 53V62L77 79.5Z"/>
+<path fill="url(#baseSlot)" d="M77 92.5 112 75V88L77 105.5Z"/>
+</g>
+</svg>
