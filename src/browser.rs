@@ -3,7 +3,7 @@ use crate::{
     engine::{Catalog, Collection, Item, Library},
     media::Kind,
 };
-use chrono::{Local, NaiveDate, TimeZone};
+use chrono::{Local, TimeZone};
 use std::{
     borrow::Cow,
     cmp::Ordering,
@@ -16,7 +16,12 @@ use std::{
 };
 
 mod items;
+mod search;
 pub use items::Items;
+use search::Expression;
+pub use search::{
+    finder_label, search_terms, top_level_terms, unwrap_alternatives, valid_comparison,
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Scope {
@@ -25,6 +30,8 @@ pub enum Scope {
     Favorites,
     Recent,
     Copies,
+    VerifiedCopies,
+    Catalogs(Vec<i64>),
     Kind(Kind),
     Tag(String),
     Collection(i64),
@@ -42,9 +49,13 @@ pub enum Sort {
     Created,
     Rating,
     Path,
+    Catalog,
+    Tags,
+    Label,
+    Checksum,
 }
 impl Sort {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 12] = [
         Self::Name,
         Self::Kind,
         Self::Extension,
@@ -53,6 +64,10 @@ impl Sort {
         Self::Created,
         Self::Rating,
         Self::Path,
+        Self::Catalog,
+        Self::Tags,
+        Self::Label,
+        Self::Checksum,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -64,6 +79,10 @@ impl Sort {
             Self::Created => "Created",
             Self::Rating => "Rating",
             Self::Path => "Path",
+            Self::Catalog => "Catalog",
+            Self::Tags => "Tags",
+            Self::Label => "Label",
+            Self::Checksum => "SHA-256",
         }
     }
 }
@@ -76,9 +95,7 @@ pub struct Location {
 }
 impl Location {
     pub fn uses_availability(&self) -> bool {
-        parse(&self.search)
-            .iter()
-            .any(|term| term.field == "is" && matches!(term.value.as_str(), "online" | "offline"))
+        Expression::parse(&self.search).uses_availability()
     }
 }
 
@@ -100,6 +117,7 @@ pub struct CatalogData {
     pub counts: BTreeMap<Kind, usize>,
     pub recent: usize,
     pub copies: HashSet<usize>,
+    pub verified: HashSet<usize>,
     names: Vec<String>,
     name_order: OnceLock<(Arc<Vec<usize>>, u64)>,
     recent_since: i64,
@@ -197,7 +215,7 @@ impl Index {
         data.online = Arc::new(
             data.sources
                 .iter()
-                .filter(|c| c.root.is_dir())
+                .filter(|c| c.is_online())
                 .map(|s| s.id)
                 .collect(),
         );
@@ -212,8 +230,7 @@ impl Index {
         Ok(index)
     }
 
-    fn from_items(sources: Vec<Catalog>, items: Vec<Item>) -> Self {
-        let items = Items::from(items);
+    fn from_items(sources: Vec<Catalog>, mut items: Vec<Item>) -> Self {
         let mut data = CatalogData {
             names: items.iter().map(|item| name(item).to_lowercase()).collect(),
             sources,
@@ -221,6 +238,8 @@ impl Index {
             ..Default::default()
         };
         let mut seen = HashMap::new();
+        let mut checksums = HashMap::new();
+        let mut folders = Vec::new();
         let mut counts = BTreeMap::new();
         let mut favorites = 0;
         for (idx, item) in items.iter().enumerate() {
@@ -231,15 +250,25 @@ impl Index {
             {
                 data.copies.extend([first, idx]);
             }
-            let folders = data.children.entry(item.catalog_id).or_default();
+            if item.kind != Kind::Folder
+                && !item.archived
+                && let Some(hash) = item.checksum.as_deref().filter(|hash| !hash.is_empty())
+                && let Some(first) = checksums.insert((hash, item.size), idx)
+            {
+                data.verified.extend([first, idx]);
+            }
             if item.kind == Kind::Folder {
-                folders.entry(item.path.clone()).or_default();
+                folders.push(idx);
+            }
+            let children_by_path = data.children.entry(item.catalog_id).or_default();
+            if item.kind == Kind::Folder {
+                children_by_path.entry(item.path.clone()).or_default();
             }
             let parent = item.path.parent().unwrap_or(Path::new(""));
-            if let Some(children) = folders.get_mut(parent) {
+            if let Some(children) = children_by_path.get_mut(parent) {
                 children.push(idx);
             } else {
-                folders.insert(parent.to_owned(), vec![idx]);
+                children_by_path.insert(parent.to_owned(), vec![idx]);
             }
             *data.counts.entry(item.kind).or_default() += 1;
             data.recent += usize::from(item.modified >= data.recent_since);
@@ -248,9 +277,22 @@ impl Index {
                 *counts.entry(tag.to_owned()).or_default() += 1;
             }
         }
+        // SQLite does not guarantee parent-before-child order. Every descendant
+        // has a longer path, so a single bottom-up pass covers deep trees too.
+        // Archive files contribute their actual size. Their virtual children
+        // contribute only to folder totals within the archive.
+        drop(checksums);
+        folders.sort_unstable_by_key(|&i| std::cmp::Reverse(items[i].path.as_os_str().len()));
+        for idx in folders {
+            let folder = &items[idx];
+            let children = &data.children[&folder.catalog_id][&folder.path];
+            items[idx].size = children.iter().fold(0u64, |total, &child| {
+                total.saturating_add(items[child].size)
+            });
+        }
         Self {
             data: Arc::new(data),
-            items,
+            items: Items::from(items),
             tags: Arc::new(TagCounts(counts.into_iter().collect())),
             favorites,
             online: Arc::default(),
@@ -328,10 +370,28 @@ impl Index {
         keep: Option<i64>,
         cancel: &AtomicBool,
     ) -> Option<Matches> {
+        self.query_with_folders(location, sort, descending, keep, cancel, None)
+    }
+
+    /// Expand only direct folder listings. Recursive views and searches already
+    /// list descendants and must never insert the same item twice.
+    pub fn query_with_folders(
+        &self,
+        location: &Location,
+        sort: Sort,
+        descending: bool,
+        keep: Option<i64>,
+        cancel: &AtomicBool,
+        expanded: Option<&HashSet<i64>>,
+    ) -> Option<Matches> {
         if cancel.load(AtomicOrdering::Relaxed) {
             return None;
         }
-        let terms = parse(&location.search);
+        let terms = Expression::parse(&location.search);
+        let catalogs = match &location.scope {
+            Scope::Catalogs(ids) => ids.iter().copied().collect::<HashSet<_>>(),
+            _ => HashSet::new(),
+        };
         let collection = if let Scope::Collection(id) = location.scope {
             self.collections.iter().find(|c| c.id == id)
         } else {
@@ -343,6 +403,11 @@ impl Index {
             }
             _ => None,
         };
+        if let (Some(roots), Some(expanded)) = (direct, expanded)
+            && !expanded.is_empty()
+        {
+            return self.folder_tree(roots, (sort, descending), keep, cancel, expanded);
+        }
         // Keep the default ordering across searches. Only filter it when the
         // task already visits the whole catalog, never for a single folder.
         let entire_catalog = direct.is_none_or(|rows| rows.len() == self.items.len());
@@ -381,6 +446,8 @@ impl Index {
                 Scope::Favorites => item.favorite,
                 Scope::Recent => item.modified >= self.recent_since,
                 Scope::Copies => self.copies.contains(&idx),
+                Scope::VerifiedCopies => self.verified.contains(&idx),
+                Scope::Catalogs(_) => catalogs.contains(&item.catalog_id),
                 Scope::Tag(tag) => tags(&item.tags).any(|t| t == tag),
                 Scope::Collection(_) => collection.is_some_and(|c| c.members.contains(&item.id)),
                 Scope::Kind(kind) => item.kind == *kind,
@@ -391,11 +458,7 @@ impl Index {
                             && item.path.starts_with(path))
                 }
             };
-            if inside
-                && terms
-                    .iter()
-                    .all(|term| self.matches(idx, term, &mut scratch))
-            {
+            if inside && terms.matches(self, idx, &mut scratch) {
                 rows.push(idx);
                 if keep == Some(item.id) {
                     keep_row = Some(idx);
@@ -433,6 +496,47 @@ impl Index {
         })
     }
 
+    fn folder_tree(
+        &self,
+        roots: &[usize],
+        (sort, descending): (Sort, bool),
+        keep: Option<i64>,
+        cancel: &AtomicBool,
+        expanded: &HashSet<i64>,
+    ) -> Option<Matches> {
+        // Pull from the end of the stack. Reverse the comparison so siblings
+        // appear in the requested order, regardless of the depth of the tree.
+        let compare = |&i: &usize, &j: &usize| self.compare(j, i, sort, descending);
+        let mut pending = roots.to_vec();
+        sort_cancellable(&mut pending, compare, cancel)?;
+        let mut rows = Vec::with_capacity(roots.len());
+        let mut selected = 0;
+        let mut bytes = 0u64;
+        while let Some(idx) = pending.pop() {
+            if rows.len().is_multiple_of(256) && cancel.load(AtomicOrdering::Relaxed) {
+                return None;
+            }
+            let item = &self.items[idx];
+            if keep == Some(item.id) {
+                selected = rows.len();
+            }
+            rows.push(idx);
+            if item.kind != Kind::Folder {
+                bytes = bytes.saturating_add(item.size);
+            }
+            if expanded.contains(&item.id) && self.container(item) {
+                let start = pending.len();
+                pending.extend_from_slice(self.children(item.catalog_id, &item.path));
+                sort_cancellable(&mut pending[start..], compare, cancel)?;
+            }
+        }
+        Some(Matches {
+            rows: Arc::new(rows),
+            bytes,
+            selected,
+        })
+    }
+
     pub fn sort(&self, results: &mut [usize], sort: Sort, descending: bool) {
         results.sort_unstable_by(|&i, &j| self.compare(i, j, sort, descending));
     }
@@ -448,6 +552,13 @@ impl Index {
             Sort::Created => a.created.cmp(&b.created),
             Sort::Rating => a.rating.cmp(&b.rating),
             Sort::Path => a.path.cmp(&b.path),
+            Sort::Catalog => self
+                .source(a.catalog_id)
+                .map(|source| &source.name)
+                .cmp(&self.source(b.catalog_id).map(|source| &source.name)),
+            Sort::Tags => a.tags.cmp(&b.tags),
+            Sort::Label => a.finder_color.cmp(&b.finder_color),
+            Sort::Checksum => a.checksum.cmp(&b.checksum),
         }
         .then_with(|| natural(&self.names[i], &self.names[j]))
         .then_with(|| a.path.cmp(&b.path))
@@ -460,71 +571,6 @@ impl Index {
         } else {
             order
         }
-    }
-
-    fn matches(&self, idx: usize, term: &Term, scratch: &mut String) -> bool {
-        let item = &self.items[idx];
-        let value = term.value.as_str();
-        let mut has = |text: &str| {
-            if text.is_empty() {
-                return value.is_empty();
-            }
-            if !text.is_ascii() {
-                return text.to_lowercase().contains(value);
-            }
-            scratch.clear();
-            scratch.push_str(text);
-            scratch.make_ascii_lowercase();
-            scratch.contains(value)
-        };
-        let yes = match term.field.as_str() {
-            "name" => self.names[idx].contains(value),
-            "kind" => item
-                .kind
-                .label()
-                .eq_ignore_ascii_case(value.trim_end_matches('s')),
-            "ext" => ext(item).eq_ignore_ascii_case(value.trim_start_matches('.')),
-            "path" => has(&item.path.to_string_lossy()),
-            "catalog" => self.source(item.catalog_id).is_some_and(|c| has(&c.name)),
-            "tag" => tags(&item.tags).any(|tag| {
-                if tag.is_ascii() {
-                    tag.eq_ignore_ascii_case(value)
-                } else {
-                    tag.to_lowercase() == value
-                }
-            }),
-            "note" => has(&item.note),
-            "rating" => term
-                .range
-                .as_ref()
-                .is_some_and(|r| r.contains(&u64::from(item.rating))),
-            "size" => term.range.as_ref().is_some_and(|r| r.contains(&item.size)),
-            "before" | "after" => term.day.is_some_and(|t| {
-                item.modified != 0
-                    && if term.field == "before" {
-                        item.modified < t
-                    } else {
-                        item.modified >= t
-                    }
-            }),
-            "is" => match value {
-                "online" => self.online.contains(&item.catalog_id),
-                "offline" => !self.online.contains(&item.catalog_id),
-                "favorite" => item.favorite,
-                "untagged" => tags(&item.tags).next().is_none(),
-                "archived" => item.archived,
-                "duplicate" => self.copies.contains(&idx),
-                _ => false,
-            },
-            _ => {
-                self.names[idx].contains(value)
-                    || has(&item.tags)
-                    || has(&item.note)
-                    || has(&item.details)
-                    || has(&item.path.to_string_lossy())
-            }
-        };
-        yes != term.exclude
     }
 }
 
@@ -582,117 +628,6 @@ fn sort_cancellable(
     Some(())
 }
 
-#[derive(Debug)]
-struct Term {
-    field: String,
-    value: String,
-    exclude: bool,
-    day: Option<i64>,
-    range: Option<std::ops::RangeInclusive<u64>>,
-}
-
-/// Preserve quoted phrases and their spelling for editing a saved or live query.
-pub fn search_terms(raw: &str) -> impl Iterator<Item = &str> {
-    let mut quoted = false;
-    raw.split(move |c: char| {
-        if c == '"' {
-            quoted = !quoted;
-        }
-        c.is_whitespace() && !quoted
-    })
-    .filter(|part| !part.is_empty())
-}
-
-fn parse(raw: &str) -> Vec<Term> {
-    search_terms(raw)
-        .filter_map(|part| {
-            let exclude = part.starts_with('-') && part.len() > 1;
-            let part = part[usize::from(exclude)..].replace('"', "").to_lowercase();
-            if part.is_empty() {
-                return None;
-            }
-            let (field, value) = part
-                .split_once(':')
-                .filter(|(f, _)| {
-                    matches!(
-                        *f,
-                        "name"
-                            | "kind"
-                            | "ext"
-                            | "path"
-                            | "catalog"
-                            | "tag"
-                            | "note"
-                            | "rating"
-                            | "size"
-                            | "before"
-                            | "after"
-                            | "is"
-                    )
-                })
-                .unwrap_or(("", &part));
-            let day = if matches!(field, "before" | "after") {
-                let day = match value {
-                    "today" => Some(Local::now().date_naive()),
-                    "7d" | "30d" | "365d" => {
-                        // Calendar days including today. Re-evaluate saved searches
-                        // in local time so a DST change doesn't shift the cutoff.
-                        let days = value.strip_suffix('d')?.parse::<u64>().ok()?;
-                        Local::now()
-                            .date_naive()
-                            .checked_sub_days(chrono::Days::new(days - 1))
-                    }
-                    _ => NaiveDate::parse_from_str(value, "%Y-%m-%d").ok(),
-                };
-                day.and_then(|d| d.and_hms_opt(0, 0, 0))
-                    .and_then(|t| Local.from_local_datetime(&t).earliest())
-                    .map(|d| d.timestamp())
-            } else {
-                None
-            };
-            Some(Term {
-                field: field.into(),
-                value: value.into(),
-                exclude,
-                day,
-                range: match field {
-                    "size" => numeric_range(value, parse_size),
-                    "rating" => numeric_range(value, |v| v.parse().ok()),
-                    _ => None,
-                },
-            })
-        })
-        .collect()
-}
-fn numeric_range(
-    raw: &str,
-    convert: impl Fn(&str) -> Option<u64>,
-) -> Option<std::ops::RangeInclusive<u64>> {
-    let value = raw.trim_start_matches(['<', '>', '=']);
-    let n = convert(value)?;
-    Some(match &raw[..raw.len() - value.len()] {
-        ">=" => n..=u64::MAX,
-        ">" => n.checked_add(1)?..=u64::MAX,
-        "<=" => 0..=n,
-        "<" => 0..=n.checked_sub(1)?,
-        "=" | "" => n..=n,
-        _ => return None,
-    })
-}
-fn parse_size(raw: &str) -> Option<u64> {
-    let (num, unit) = raw.split_at(raw.find(|c: char| c.is_alphabetic()).unwrap_or(raw.len()));
-    let factor = match unit {
-        "b" | "" => 1.,
-        "k" | "kb" => 1e3,
-        "m" | "mb" => 1e6,
-        "g" | "gb" => 1e9,
-        "t" | "tb" => 1e12,
-        _ => return None,
-    };
-    let n = num.parse::<f64>().ok()? * factor;
-    (n.is_finite() && n >= 0.).then_some(n as u64)
-}
-
 // Compare digit runs by significant length so file2 precedes file10 without integer overflow.
 fn natural(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
@@ -737,19 +672,6 @@ mod tests {
         v.sort_by(|a, b| natural(a, b));
         assert_eq!(&v[..4], ["IMG_1", "IMG_001", "IMG_2", "IMG_10"]);
     }
-    #[test]
-    fn quoted_fields_and_sizes() {
-        let t = parse(r#"tag:"red car" -ext:JPG "Sea Lion" size:>=1.5MB"#);
-        assert_eq!(t.len(), 4);
-        assert_eq!(t[0].value, "red car");
-        assert!(t[1].exclude);
-        assert_eq!(t[2].value, "sea lion");
-        let range = t[3].range.as_ref().unwrap();
-        assert!(range.contains(&1_500_000));
-        assert!(!range.contains(&1_499_999));
-        assert!(numeric_range("invalid", parse_size).is_none());
-    }
-
     fn example(id: i64) -> Item {
         Item {
             id,
@@ -766,7 +688,147 @@ mod tests {
             tags: String::new(),
             note: String::new(),
             archived: false,
+            checksum: None,
+            finder_tags: String::new(),
+            finder_color: 0,
         }
+    }
+
+    #[test]
+    fn searches_include_scoped_alternatives_and_specific_metadata() {
+        let mut items: Vec<_> = (1..=4).map(example).collect();
+        items[0].details = "Camera: Red Sun\nLens: 35 mm\nDimensions: 3600 × 2400\nISO: 640\nCaptured: 2025:07:12 09:00:00".into();
+        items[0].created = Local
+            .with_ymd_and_hms(2025, 7, 14, 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        items[0].finder_tags = "Pink, To Review".into();
+        items[0].finder_color = 6;
+        items[1].catalog_id = 2;
+        items[1].details =
+            "Title: Red Sun\nArtist: Earth OR Sky\nDuration: 1:20:03\nYear: 2005".into();
+        items[2].catalog_id = 3;
+        items[2].details = items[1].details.clone();
+        items[3].details = "Author: Red Sun\nKeywords: weather, rain".into();
+        let index = Index::from_items(vec![], items);
+        let search = |q: &str| {
+            index.results(
+                &Location {
+                    search: q.into(),
+                    scope: Scope::Catalogs(vec![1, 2]),
+                    ..Default::default()
+                },
+                Sort::Name,
+                false,
+            )
+        };
+        assert_eq!(
+            search(r#"camera:"Red Sun" OR title:"Red Sun" year:>=2000"#),
+            [0, 1]
+        );
+        assert_eq!(
+            search(r#"(camera:red OR title:red) -artist:"earth OR sky""#),
+            [0]
+        );
+        assert_eq!(
+            search(r#"artist:"Earth OR Sky" duration:>=1:20:03 duration:<4804"#),
+            [1]
+        );
+        assert!(search("duration:>4803 OR duration:1:70:00").is_empty());
+        assert_eq!(
+            search("iso:>=600 width:3600 height:<2500 lens:35 captured:2025-07-12"),
+            [0]
+        );
+        assert!(search("captured:>2025-07-12").is_empty());
+        assert_eq!(
+            search(r#"label:red finder:"to review" created:<=2025-07-14"#),
+            [0]
+        );
+        assert!(search("label:purple OR created:<2025-07-14").is_empty());
+        assert_eq!(search("author:red AND keyword:rain"), [3]);
+        assert_eq!(search("author:red OR"), [3]);
+        assert!(
+            Location {
+                search: "name:abc OR (is:offline -ext:png)".into(),
+                ..Default::default()
+            }
+            .uses_availability()
+        );
+    }
+
+    #[test]
+    fn checksum_duplicates_ignore_names_and_unhashed_candidates() {
+        let mut items: Vec<_> = (1..=5).map(example).collect();
+        items[1].catalog_id = 9;
+        items[2].path = items[1].path.clone();
+        for &idx in &[0, 1, 3, 4] {
+            items[idx].checksum = Some("ab".repeat(32));
+        }
+        items[3].size = 3;
+        items[4].archived = true;
+        let index = Index::from_items(vec![], items);
+        assert_eq!(index.copies, HashSet::from([1, 2]));
+        let mut loc = Location {
+            scope: Scope::VerifiedCopies,
+            ..Default::default()
+        };
+        assert_eq!(index.results(&loc, Sort::Checksum, false), [0, 1]);
+        loc.scope = Scope::All;
+        loc.search = "is:verified is:hashed hash:ABAB".into();
+        assert_eq!(index.results(&loc, Sort::Name, false), [0, 1]);
+    }
+
+    #[test]
+    fn folder_totals_and_expansion_preserve_archive_boundaries_and_sibling_order() {
+        let row = |id, path: &str, kind: Kind, size, archived| Item {
+            path: path.into(),
+            kind,
+            size,
+            archived,
+            ..example(id)
+        };
+        let items = vec![
+            row(1, "a/b/data.jpg", Kind::Image, 5, false),
+            row(2, "a", Kind::Folder, 0, false),
+            row(3, "a/z.zip", Kind::Archive, 10, false),
+            row(4, "a/z.zip/dir", Kind::Folder, 0, true),
+            row(5, "a/z.zip/dir/clip", Kind::Video, 500, true),
+            row(6, "c", Kind::Folder, 0, false),
+            row(7, "a/b", Kind::Folder, 0, false),
+        ];
+        let index = Index::from_items(vec![], items);
+        assert_eq!(index.items[1].size, 15);
+        assert_eq!(index.items[3].size, 500);
+        assert_eq!(index.items[5].size, 0);
+        let loc = Location {
+            scope: Scope::Folder(1, PathBuf::new()),
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let tree = |loc: &Location, opened: &[i64]| {
+            index
+                .query_with_folders(
+                    loc,
+                    Sort::Name,
+                    false,
+                    Some(1),
+                    &cancel,
+                    Some(&opened.iter().copied().collect()),
+                )
+                .unwrap()
+        };
+        let result = tree(&loc, &[2, 7, 3, 4]);
+        assert_eq!(*result.rows, [1, 6, 0, 2, 3, 4, 5]);
+        assert_eq!(result.selected, 2);
+        assert_eq!(*tree(&loc, &[2, 7]).rows, [1, 6, 0, 2, 5]);
+        assert_eq!(*tree(&loc, &[7]).rows, [1, 5]);
+        assert_eq!(index.results(&loc, Sort::Size, false), [5, 1]);
+        let filtered = Location {
+            search: "kind:folder size:>=15".into(),
+            ..loc
+        };
+        assert_eq!(*tree(&filtered, &[2, 3, 4, 7]).rows, [1, 3]);
     }
 
     #[test]

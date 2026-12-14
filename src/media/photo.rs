@@ -14,7 +14,7 @@ use std::{
 const MAX_INPUT: u64 = 96 * 1024 * 1024;
 const MAX_DECODED: u64 = 160 * 1024 * 1024;
 const MAX_METADATA: u64 = 8 * 1024 * 1024;
-const PREVIEW: u32 = 640;
+pub(super) const PREVIEW: u32 = 640;
 
 pub(super) fn image(path: &Path, target: &Path, ext: &str, details: &mut Details) -> Result<()> {
     // Some camera formats have TIFF headers. Treating their mosaics as ordinary
@@ -205,8 +205,12 @@ fn render<R: BufRead + Seek>(
     thumb.apply_orientation(orientation);
     let mut jpeg = Vec::new();
     JpegEncoder::new_with_quality(&mut jpeg, 85).encode_image(&thumb.into_rgb8())?;
+    save_preview(target, &jpeg)
+}
+
+pub(super) fn save_preview(target: &Path, jpeg: &[u8]) -> Result<()> {
     let mut file = File::create_new(target)?;
-    if let Err(error) = file.write_all(&jpeg) {
+    if let Err(error) = file.write_all(jpeg) {
         drop(file);
         let _ = std::fs::remove_file(target);
         return Err(error.into());

@@ -21,14 +21,20 @@ use std::{
 mod cache;
 mod chrome;
 mod collections;
+mod criteria;
 mod dialogs;
 mod edits;
 mod filters;
 mod jobs;
+mod library;
+mod list;
+mod maintenance;
 mod menus;
 mod motion;
 mod navigation;
+mod originals;
 mod scrollbar;
+mod searches;
 mod selection;
 mod settings;
 mod sidebar;
@@ -39,6 +45,8 @@ mod tile;
 mod views;
 #[cfg(all(feature = "visual-test", target_os = "macos"))]
 mod visual;
+#[cfg(all(test, feature = "visual-test"))]
+mod workflow_tests;
 #[cfg(all(feature = "visual-test", target_os = "macos"))]
 pub use visual::render_test;
 
@@ -80,20 +88,19 @@ impl Mode {
 }
 pub struct Settings {
     db: Connection,
-    saved: Vec<String>,
+    saved: Vec<searches::Saved>,
+    tree: library::Tree,
 }
 impl Settings {
     pub fn open(dir: &Path) -> anyhow::Result<Self> {
-        let db = Connection::open(dir.join("preferences.sqlite3"))?;
+        let mut db = Connection::open(dir.join("preferences.sqlite3"))?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS searches(query TEXT PRIMARY KEY);",
         )?;
-        let saved = db
-            .prepare("SELECT query FROM searches ORDER BY query COLLATE NOCASE")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(Self { db, saved })
+        let saved = searches::Saved::migrate(&mut db)?;
+        let tree = library::Tree::load(&db)?;
+        Ok(Self { db, saved, tree })
     }
     fn get(&self, key: &str) -> String {
         self.db
@@ -110,17 +117,6 @@ impl Settings {
             eprintln!("Could not save {key}. {err}");
         }
     }
-    fn toggle(&mut self, q: &str) -> anyhow::Result<()> {
-        if let Some(i) = self.saved.iter().position(|s| s == q) {
-            self.db.execute("DELETE FROM searches WHERE query=?", [q])?;
-            self.saved.remove(i);
-        } else {
-            self.db.execute("INSERT INTO searches VALUES(?)", [q])?;
-            self.saved.push(q.into());
-            self.saved.sort_by_key(|s| s.to_lowercase());
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone)]
@@ -132,6 +128,11 @@ enum Dialog {
     Actions,
     About,
     CatalogDetails,
+    Metadata(criteria::Criterion),
+    Library(library::Panel),
+    Searches(searches::Panel),
+    Verification,
+    FinderTags(i64, u8, (String, u8)),
     RenameSource(i64),
     Relink(Arc<opennf::engine::Relink>),
     Context(Point<Pixels>),
@@ -177,6 +178,15 @@ enum Cmd {
     Reverse,
     Search(String),
     Bookmark,
+    Metadata,
+    Library(library::Action),
+    Searches(searches::Action),
+    QuickLook,
+    OpenWith,
+    FinderTags,
+    SaveFinderTags,
+    RefreshAll,
+    Verify,
     SaveCatalogName,
     ApplyRelink,
     RenameCatalog,
@@ -198,7 +208,8 @@ enum Cmd {
     Clear,
 }
 struct Progress {
-    cancel: Arc<AtomicBool>,
+    verb: &'static str,
+    cancel: Option<Arc<AtomicBool>>,
     status: (usize, String),
 }
 
@@ -213,11 +224,17 @@ pub struct Workspace {
     selection: Option<selection::Selection>,
     selection_revision: u64,
     edit_revision: u64,
+    fields: [Entity<TextField>; 3],
+    scope_choice: searches::Selection,
+    pending_mounts: HashSet<i64>,
+    observed_sources: HashSet<i64>,
+    verification: Option<Arc<maintenance::Report>>,
     collection_name: Entity<TextField>,
     index: Arc<Index>,
     cache: Entity<cache::Previews>,
     query: Option<jobs::Query>,
     checking: bool,
+    recheck_mounts: bool,
     pending_child: Option<i64>,
     loc: Location,
     past: Vec<navigation::Visit>,
@@ -238,6 +255,7 @@ pub struct Workspace {
     motion: motion::Motion,
     smooth_scroll: bool,
     child_column: Option<views::ChildColumn>,
+    list: list::List,
     side_scroll: UniformListScrollHandle,
     scroll: UniformListScrollHandle,
     filmstrip: ScrollHandle,
@@ -307,6 +325,15 @@ impl Workspace {
             )
             .detach();
         }
+        let fields = std::array::from_fn(|_| cx.new(|cx| TextField::new("", cx)));
+        for field in &fields {
+            cx.subscribe_in(field, window, |s: &mut Self, _, event, w, cx| match event {
+                Edit::Submit => s.submit_dialog(w, cx),
+                Edit::Cancel => s.command(Cmd::Dismiss, w, cx),
+                _ => {}
+            })
+            .detach();
+        }
         let stored = prefs.get("mode");
         let mode = Mode::ALL
             .into_iter()
@@ -328,17 +355,24 @@ impl Workspace {
             compact: prefs.get("compact") == "true",
             grid_info: prefs.get("grid_info") != "false",
             defaults: settings::defaults(&prefs),
+            list: list::List::load(&prefs),
             prefs,
             history: Default::default(),
             selection: None,
             selection_revision: 0,
             edit_revision: 0,
             deferred_reload: None,
+            fields,
+            scope_choice: Default::default(),
+            observed_sources: Default::default(),
+            pending_mounts: Default::default(),
+            verification: None,
             collection_name,
             index: Arc::default(),
             cache: cache::Previews::new(cx),
             query: None,
             checking: false,
+            recheck_mounts: false,
             pending_child: None,
             loc: Location::default(),
             past: vec![],
@@ -386,8 +420,8 @@ impl Workspace {
     // Window close and Quit share this check. An ordered series of edits must
     // finish before the GPUI executor is released with the last window.
     fn ready_to_close(&mut self, cx: &mut Cx) -> bool {
-        if let Some(scan) = &self.progress {
-            scan.cancel.store(true, Ordering::Relaxed);
+        if let Some(cancel) = self.progress.as_ref().and_then(|p| p.cancel.as_ref()) {
+            cancel.store(true, Ordering::Relaxed);
         }
         self.quit_after_save = self.history.busy || self.progress.is_some();
         if self.quit_after_save {
@@ -431,6 +465,23 @@ impl Workspace {
         self.scroll
             .scroll_to_item(self.selected / self.columns, ScrollStrategy::Nearest);
     }
+    fn fill_fields(&self, values: [String; 3], w: &mut Window, cx: &mut Cx) {
+        for (field, text) in self.fields.iter().zip(values) {
+            field.update(cx, |f, cx| f.set_text(text, cx));
+        }
+        self.fields[0].focus_handle(cx).focus(w, cx);
+    }
+    fn submit_dialog(&mut self, w: &mut Window, cx: &mut Cx) {
+        let cmd = match self.dialog {
+            Some(Dialog::Configure(..)) => Cmd::Scan,
+            Some(Dialog::Metadata(_)) => Cmd::Metadata,
+            Some(Dialog::Searches(_)) => Cmd::Searches(searches::Action::Save),
+            Some(Dialog::Library(_)) => Cmd::Library(library::Action::Save),
+            Some(Dialog::FinderTags(..)) => Cmd::SaveFinderTags,
+            _ => return,
+        };
+        self.command(cmd, w, cx);
+    }
     fn selection_dialog_open(&self) -> bool {
         matches!(
             self.dialog,
@@ -440,6 +491,7 @@ impl Workspace {
                     | Dialog::Organize
                     | Dialog::NameCollection(..)
                     | Dialog::RenameSource(_)
+                    | Dialog::FinderTags(..)
             )
         )
     }
@@ -465,14 +517,25 @@ impl Workspace {
         self.next.clear();
         self.apply(loc, cx);
     }
-    fn set_mode(&mut self, mode: Mode) {
+    fn set_mode(&mut self, mode: Mode, cx: &mut Cx) {
+        let was_list = self.mode == Mode::List;
+        let update_tree = was_list != (mode == Mode::List)
+            && !self.list.expanded.is_empty()
+            && self.browsing_folder();
+        if update_tree && was_list {
+            self.leave_tree();
+        }
         if self.mode != Mode::Gallery {
             self.return_mode = self.mode;
         }
         self.mode = mode;
         self.prefs.set("mode", mode.icon());
         self.columns = 1;
-        self.ensure_visible();
+        if update_tree {
+            self.rebuild(self.current().map(|item| item.id), cx);
+        } else {
+            self.ensure_visible();
+        }
     }
 
     fn flash(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
@@ -492,40 +555,6 @@ impl Workspace {
         cx.notify();
     }
 
-    fn open(&mut self, reveal: bool, cx: &mut Context<Self>) {
-        let (Some(item), Some(path)) = (self.current(), self.current_path()) else {
-            return;
-        };
-        if !reveal && self.index.container(item) {
-            self.go(
-                Location {
-                    scope: Scope::Folder(item.catalog_id, item.path.clone()),
-                    ..Default::default()
-                },
-                cx,
-            );
-        } else if item.archived {
-            self.flash(
-                "This is a ZIP entry. Open its containing archive to extract it.",
-                cx,
-            );
-        } else {
-            // A network volume may take several seconds to answer.
-            let job = cx.background_spawn(async move { path.exists().then_some(path) });
-            cx.spawn(async move |this, cx| {
-                let result = job.await;
-                let _ = this.update(cx, |s, cx| match result {
-                    Some(path) if reveal => cx.reveal_path(&shell_path(path)),
-                    Some(path) => cx.open_with_system(&shell_path(path)),
-                    None => s.flash(
-                        "Source unavailable. Reconnect the volume or refresh this catalog.",
-                        cx,
-                    ),
-                });
-            })
-            .detach();
-        }
-    }
     fn command(&mut self, cmd: Cmd, window: &mut Window, cx: &mut Context<Self>) {
         if (self.loading
             && matches!(
@@ -552,6 +581,10 @@ impl Workspace {
                     | Cmd::Save
                     | Cmd::Edit
                     | Cmd::Open
+                    | Cmd::OpenWith
+                    | Cmd::QuickLook
+                    | Cmd::FinderTags
+                    | Cmd::SaveFinderTags
                     | Cmd::Organize
                     | Cmd::NewCollection
                     | Cmd::Membership(..)
@@ -624,7 +657,7 @@ impl Workspace {
                     self.restore_visit(loc, cx);
                 }
             }
-            Cmd::Mode(m) => self.set_mode(m),
+            Cmd::Mode(m) => self.set_mode(m, cx),
             Cmd::Sidebar => {
                 self.sidebar = !self.sidebar;
                 self.prefs.set("sidebar", &self.sidebar.to_string());
@@ -668,18 +701,18 @@ impl Workspace {
                 },
                 cx,
             ),
+            Cmd::Metadata => self.criterion(old, window, cx),
             Cmd::Bookmark => {
-                let q = self.loc.search.clone();
-                if !q.trim().is_empty() {
-                    if let Err(err) = self.prefs.toggle(&q) {
-                        self.flash(err.to_string(), cx)
-                    } else if self.prefs.saved.contains(&q) {
-                        self.flash("Saved search across all catalogs", cx)
-                    } else {
-                        self.flash("Removed saved search", cx)
-                    }
-                }
+                self.bookmark(self.prefs.saved_here(&self.loc).map(|s| s.id), window, cx)
             }
+            Cmd::Library(action) => self.library_command(action, old, window, cx),
+            Cmd::Searches(action) => self.search_command(action, old, window, cx),
+            Cmd::RefreshAll => self.refresh_all(cx),
+            Cmd::Verify => self.verify(cx),
+            Cmd::Open | Cmd::Reveal | Cmd::QuickLook | Cmd::OpenWith => {
+                self.original(cmd, window, cx)
+            }
+            Cmd::FinderTags | Cmd::SaveFinderTags => self.finder_command(cmd, old, window, cx),
             Cmd::New => self.choose(cx),
             Cmd::CatalogInfo
             | Cmd::RenameCatalog
@@ -688,7 +721,7 @@ impl Workspace {
             | Cmd::SaveCatalogName => self.catalog_command(cmd, old, window, cx),
             Cmd::Refresh => {
                 if let Some(s) = self.source() {
-                    self.dialog = Some(Dialog::Configure(vec![s.root.clone()], s.options));
+                    self.configure(vec![s.root.clone()], cx);
                 }
             }
             Cmd::Scan => {
@@ -697,8 +730,8 @@ impl Workspace {
                 }
             }
             Cmd::Cancel => {
-                if let Some(p) = &self.progress {
-                    p.cancel.store(true, Ordering::Relaxed);
+                if let Some(cancel) = self.progress.as_ref().and_then(|p| p.cancel.as_ref()) {
+                    cancel.store(true, Ordering::Relaxed);
                 }
             }
             Cmd::Remove => {
@@ -706,8 +739,6 @@ impl Workspace {
                     self.remove(id, cx);
                 }
             }
-            Cmd::Open => self.open(false, cx),
-            Cmd::Reveal => self.open(true, cx),
             Cmd::Edit => {
                 self.edit_revision = self.selection_revision;
                 if self.selection_count() > 1 {
@@ -763,8 +794,29 @@ impl Workspace {
         if self.dialog.is_some() {
             match key {
                 "escape" => self.command(Cmd::Dismiss, w, cx),
-                "enter" if matches!(self.dialog, Some(Dialog::Configure(..))) => {
-                    self.command(Cmd::Scan, w, cx)
+                "enter" => self.submit_dialog(w, cx),
+                "tab"
+                    if matches!(
+                        self.dialog,
+                        Some(
+                            Dialog::Searches(searches::Panel::Edit(_))
+                                | Dialog::Library(library::Panel::Card(_))
+                        )
+                    ) =>
+                {
+                    let n = if matches!(self.dialog, Some(Dialog::Library(_))) {
+                        3
+                    } else {
+                        2
+                    };
+                    let current = self.fields[..n]
+                        .iter()
+                        .position(|f| f.focus_handle(cx).is_focused(w))
+                        .unwrap_or(n - 1);
+                    self.fields[(current + if k.modifiers.shift { n - 1 } else { 1 }) % n]
+                        .focus_handle(cx)
+                        .focus(w, cx);
+                    cx.stop_propagation();
                 }
                 "tab" if matches!(self.dialog, Some(Dialog::Settings(_))) => {
                     self.settings_tab(k.modifiers.shift, w, cx);
@@ -789,10 +841,15 @@ impl Workspace {
         if k.modifiers.platform || k.modifiers.control || k.modifiers.alt {
             return;
         }
+        if !k.modifiers.shift && self.list_arrow(key, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let action = match key {
             "escape" if self.selection_count() > 1 => Cmd::ClearSelection,
             "escape" if !self.loc.search.is_empty() => Cmd::Clear,
             "escape" if self.mode == Mode::Gallery => Cmd::Mode(self.return_mode),
+            "space" if w.can_preview_files() && self.current().is_some() => Cmd::QuickLook,
             "space" => Cmd::Mode(if self.mode == Mode::Gallery {
                 self.return_mode
             } else {

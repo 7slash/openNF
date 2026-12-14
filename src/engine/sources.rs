@@ -16,43 +16,38 @@ pub struct Relink {
     pub sampled: usize,
     pub matched: usize,
     revision: i64,
-    identity: Identity,
+    identity: String,
     match_mask: u32,
     library: PathBuf,
 }
 
-#[cfg(unix)]
-type Identity = (u64, u64);
-#[cfg(windows)]
-type Identity = u64;
-
-fn folder_identity(root: &Path) -> Result<Identity> {
+fn folder_identity(root: &Path) -> Result<String> {
     // A trailing slash can make the OS follow a final symlink even for lstat.
     let root = root.components().as_path();
-    let meta = root
-        .symlink_metadata()
-        .with_context(|| format!("Cannot access {}", root.display()))?;
-    ensure!(
-        meta.is_dir() && !scan::is_link(&meta),
-        "Choose a folder or mounted volume directly."
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Ok((meta.dev(), meta.ino()))
+    Ok(identity::volume(root)
+        .with_context(|| format!("Cannot access {}", root.display()))?
+        .identity)
+}
+
+/// Old databases have no stored drive identifier. Never silently enroll a
+/// source that disagrees with even one of the sampled entries.
+pub(super) fn check_legacy(db: &Connection, id: i64, root: &Path, library: &Path) -> Result<()> {
+    for sample in samples(db, id)? {
+        ensure!(
+            sample.matches(root, library, true)?,
+            "This older catalog may belong to a different drive. Use Reconnect Catalog to review it first."
+        );
     }
-    #[cfg(windows)]
-    {
-        // Stable Rust does not expose the Windows file ID through MetadataExt.
-        use std::os::windows::fs::MetadataExt;
-        Ok(meta.creation_time())
-    }
+    Ok(())
 }
 
 struct Sample {
     path: PathBuf,
     folder: bool,
     size: u64,
+    modified: i64,
+    nanos: u32,
+    created: i64,
 }
 
 // Walk the indexed paths in order and decode only the evenly spaced probes.
@@ -66,7 +61,8 @@ fn samples(db: &Connection, id: i64) -> Result<Vec<Sample>> {
     )?;
     let dirs = folders.min((SAMPLE_LIMIT / 8).max(SAMPLE_LIMIT.saturating_sub(files)));
     let mut statement = db.prepare(
-        "SELECT path, size FROM items WHERE catalog_id=? AND archived=0 AND folder=? ORDER BY path",
+        "SELECT path,size,modified,nanos,created FROM items
+         WHERE catalog_id=? AND archived=0 AND folder=? ORDER BY path",
     )?;
     let mut samples = Vec::with_capacity(SAMPLE_LIMIT);
     for (folder, total, count) in [
@@ -86,6 +82,9 @@ fn samples(db: &Connection, id: i64) -> Result<Vec<Sample>> {
                 path: decode(row.get(0)?),
                 folder,
                 size: row.get(1)?,
+                modified: row.get(2)?,
+                nanos: row.get(3)?,
+                created: row.get(4)?,
             });
             next += 1;
         }
@@ -94,7 +93,7 @@ fn samples(db: &Connection, id: i64) -> Result<Vec<Sample>> {
 }
 
 impl Sample {
-    fn matches(&self, root: &Path, library: &Path) -> Result<bool> {
+    fn matches(&self, root: &Path, library: &Path, legacy: bool) -> Result<bool> {
         let mut path = root.to_owned();
         let mut parts = self.path.components().peekable();
         while let Some(part) = parts.next() {
@@ -115,6 +114,30 @@ impl Sample {
                 "A sampled path is a link. Choose the original folder."
             );
             if parts.peek().is_none() {
+                if legacy {
+                    // Size alone is particularly weak for a catalog with
+                    // few files. Require all available time evidence before
+                    // committing its first persistent root identity.
+                    use chrono::{DateTime, Utc};
+                    if self.created != 0
+                        && !meta
+                            .created()
+                            .ok()
+                            .is_some_and(|t| DateTime::<Utc>::from(t).timestamp() == self.created)
+                    {
+                        return Ok(false);
+                    }
+                    if !self.folder
+                        && self.modified != 0
+                        && !meta.modified().ok().is_some_and(|t| {
+                            let time = DateTime::<Utc>::from(t);
+                            time.timestamp() == self.modified
+                                && time.timestamp_subsec_nanos() == self.nanos
+                        })
+                    {
+                        return Ok(false);
+                    }
+                }
                 return Ok(if self.folder {
                     meta.is_dir()
                 } else {
@@ -169,21 +192,21 @@ impl Library {
 
         let mut db = self.connect()?;
         let tx = db.transaction()?;
-        let (old_root, revision, count): (PathBuf, i64, usize) = tx
+        let (old_root, revision, count, previous): (PathBuf, i64, usize, Option<String>) = tx
             .query_row(
-                "SELECT root, revision, item_count FROM catalogs WHERE id=?",
+                "SELECT root, revision, item_count, identity FROM catalogs WHERE id=?",
                 [id],
-                |row| Ok((decode(row.get(0)?), row.get(1)?, row.get(2)?)),
+                |row| Ok((decode(row.get(0)?), row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?
             .context("This catalog no longer exists.")?;
         ensure!(
-            new_root != old_root,
+            new_root != old_root || previous.as_ref() != Some(&identity),
             "This is already the catalog's folder."
         );
         let taken: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM catalogs WHERE root=?)",
-            [encode(&new_root)],
+            "SELECT EXISTS(SELECT 1 FROM catalogs WHERE root=? AND id!=?)",
+            params![encode(&new_root), id],
             |row| row.get(0),
         )?;
         ensure!(!taken, "Another catalog already uses this folder.");
@@ -194,7 +217,7 @@ impl Library {
         let mut mask = 0u32;
         let mut file_match = false;
         for (i, sample) in samples.iter().enumerate() {
-            if sample.matches(&new_root, &self.dir)? {
+            if sample.matches(&new_root, &self.dir, false)? {
                 mask |= 1 << i;
                 file_match |= !sample.folder;
             }
@@ -231,14 +254,15 @@ impl Library {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
-            "UPDATE catalogs SET root=?1, revision=revision+1
+            "UPDATE catalogs SET root=?1, identity=?5, relinked=1, revision=revision+1
              WHERE id=?2 AND root=?3 AND revision=?4
-             AND NOT EXISTS (SELECT 1 FROM catalogs WHERE root=?1)",
+             AND NOT EXISTS (SELECT 1 FROM catalogs WHERE root=?1 AND id!=?2)",
             params![
                 encode(&plan.new_root),
                 plan.id,
                 encode(&plan.old_root),
-                plan.revision
+                plan.revision,
+                plan.identity
             ],
         )?;
         ensure!(

@@ -272,7 +272,7 @@ impl Workspace {
         }
         if self.query.is_some()
             || !self.loc.search.is_empty()
-            || self.sort == Sort::Rating
+            || matches!(self.sort, Sort::Rating | Sort::Tags)
             || matches!(self.loc.scope, Scope::Favorites | Scope::Tag(_))
         {
             self.rebuild(self.current().map(|i| i.id), cx);

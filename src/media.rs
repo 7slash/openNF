@@ -107,8 +107,20 @@ impl Kind {
 /// The caller supplies a fresh thumbnail path and never passes directories or symlinks.
 pub fn inspect(path: &Path, thumbnail_target: &Path) -> String {
     let ext = extension(path);
+    let kind = Kind::from_extension(&ext);
     let mut details = Details::default();
-    let _ = match Kind::from_extension(&ext) {
+    #[cfg(target_os = "macos")]
+    if (kind == Kind::Video || ext == "pdf")
+        && let Some((jpeg, pages)) = crate::platform::thumbnail(path, ext == "pdf", photo::PREVIEW)
+    {
+        if pages > 0 {
+            details.field("Pages", &pages.to_string());
+        }
+        if !jpeg.is_empty() {
+            let _ = photo::save_preview(thumbnail_target, &jpeg);
+        }
+    }
+    let _ = match kind {
         Kind::Image => photo::image(path, thumbnail_target, &ext, &mut details),
         Kind::Audio => audio(path, thumbnail_target, &mut details),
         Kind::Video

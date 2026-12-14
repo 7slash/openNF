@@ -1,5 +1,5 @@
-//! Organization stays entirely inside the catalog. Item IDs survive rescans
-//! of the same relative path, and foreign keys clean up removed memberships.
+//! Organization stays inside the catalog. Refresh reconciles item identities
+//! and retains recoverable memberships separately from the live selection.
 use super::*;
 use std::collections::HashSet;
 

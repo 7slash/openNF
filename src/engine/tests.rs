@@ -406,3 +406,543 @@ fn batch_annotation_failure_rolls_back_every_item() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn moved_and_swapped_items_keep_ids_while_new_occupants_do_not_inherit_them() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::create_dir(f.root.join("album"))?;
+    for (path, data) in [
+        ("left", "a"),
+        ("right", "b"),
+        ("album/moved", "c"),
+        ("replace", "d"),
+    ] {
+        fs::write(f.root.join(path), data)?;
+    }
+    let first = f.scan()?;
+    let old = f.library.items()?;
+    for item in &old {
+        f.library
+            .annotate(item.id, 4, true, "", &item.path.to_string_lossy())?;
+    }
+    f.library.edit_collection(
+        &CollectionEdit::Create("Retained".into()),
+        old.iter().map(|i| i.id),
+    )?;
+    let replaced = old.iter().find(|i| i.path == Path::new("replace")).unwrap();
+    fs::rename(f.root.join("left"), f.root.join("temporary"))?;
+    fs::rename(f.root.join("right"), f.root.join("left"))?;
+    fs::rename(f.root.join("temporary"), f.root.join("right"))?;
+    fs::rename(f.root.join("album"), f.root.join("renamed"))?;
+    fs::rename(f.root.join("replace"), f.home.join("previous"))?;
+    fs::write(f.root.join("replace"), "e")?;
+    assert!(f.library.checked_path(replaced.id).is_err());
+    assert!(
+        f.library
+            .set_finder_tags(replaced.id, "unsafe", 0, &Default::default())
+            .is_err()
+    );
+    f.library
+        .refresh(&first, &AtomicBool::new(false), |_, _| {})?;
+    let (_, items, collections) = f.library.snapshot()?;
+    assert_eq!(collections[0].members.len(), 4);
+    for (before, after) in [
+        ("left", "right"),
+        ("right", "left"),
+        ("album", "renamed"),
+        ("album/moved", "renamed/moved"),
+    ] {
+        let original = old.iter().find(|i| i.path == Path::new(before)).unwrap();
+        let current = items.iter().find(|i| i.path == Path::new(after)).unwrap();
+        assert_eq!(current.id, original.id);
+        assert_eq!(current.note, original.path.to_string_lossy());
+        assert!(collections[0].members.contains(&current.id));
+        assert_eq!(
+            f.library.checked_path(current.id)?,
+            f.root.join(after).canonicalize()?
+        );
+    }
+    let replacement = items
+        .iter()
+        .find(|i| i.path == Path::new("replace"))
+        .unwrap();
+    assert_ne!(replacement.id, replaced.id);
+    assert!(replacement.note.is_empty() && !replacement.favorite);
+    assert!(!collections[0].members.contains(&replacement.id));
+    Ok(())
+}
+
+#[test]
+fn an_unrelated_root_at_the_same_path_cannot_refresh_or_change_originals() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("file"), "x")?;
+    let original = f.scan()?;
+    let item = f.library.items()?[0].id;
+    fs::rename(&f.root, f.home.join("offline"))?;
+    fs::create_dir(&f.root)?;
+    fs::write(f.root.join("file"), "y")?;
+    assert!(!original.is_online());
+    assert!(f.library.checked_path(item).is_err());
+    assert!(f.scan().is_err());
+    assert_eq!(f.library.catalogs()?[0].identity, original.identity);
+    let plan = f.library.check_relink(original.id, &f.root)?;
+    f.library.relink(&plan)?;
+    assert!(f.library.catalogs()?[0].is_online());
+    assert!(
+        f.library
+            .refresh(&original, &AtomicBool::new(false), |_, _| {})
+            .is_err()
+    );
+    f.library.remove(original.id)?;
+    let replacement = f.scan()?;
+    assert_ne!(replacement.id, original.id);
+    assert!(
+        f.library
+            .refresh(&original, &AtomicBool::new(false), |_, _| {})
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_schema_preserves_annotations_and_requires_matching_source() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("first.txt"), "original")?;
+    let catalog = f.scan()?;
+    let item = f.library.items()?[0].id;
+    f.library.annotate(item, 5, true, "work", "keep")?;
+    f.library
+        .edit_collection(&CollectionEdit::Create("Keep".into()), [item])?;
+    let db = f.library.connect()?;
+    for column in [
+        "checksums",
+        "auto_refresh",
+        "relinked",
+        "exclusions",
+        "identity",
+        "capacity",
+        "available",
+    ] {
+        db.execute_batch(&format!("ALTER TABLE catalogs DROP COLUMN {column}"))?;
+    }
+    for column in ["file_key", "checksum", "finder_tags", "finder_color"] {
+        db.execute_batch(&format!("ALTER TABLE items DROP COLUMN {column}"))?;
+    }
+    db.execute("UPDATE items SET details='obsolete cache'", [])?;
+    drop(db);
+    let library = Library::open(&f.library.dir)?;
+    let legacy = library.catalogs()?.remove(0);
+    assert_eq!(legacy.id, catalog.id);
+    assert!(
+        legacy.identity.is_none() && !legacy.can_auto_refresh() && !legacy.options.auto_refresh
+    );
+    assert!(library.checked_path(item).is_err());
+    fs::rename(&f.root, f.home.join("safe"))?;
+    fs::create_dir(&f.root)?;
+    let wrong = f.root.join("first.txt");
+    fs::write(&wrong, "replaced")?;
+    fs::File::open(&wrong)?.set_modified(std::time::UNIX_EPOCH)?;
+    assert!(
+        library
+            .refresh(&legacy, &AtomicBool::new(false), |_, _| {})
+            .is_err()
+    );
+    assert_eq!(library.items()?[0].note, "keep");
+    fs::rename(&f.root, f.home.join("bad"))?;
+    fs::rename(f.home.join("safe"), &f.root)?;
+    let upgraded = library.refresh(&legacy, &AtomicBool::new(false), |_, _| {})?;
+    assert!(upgraded.identity.is_some());
+    let (_, items, collections) = library.snapshot()?;
+    assert_eq!(items[0].id, item);
+    assert_eq!(items[0].note, "keep");
+    assert_ne!(items[0].details, "obsolete cache");
+    assert!(collections[0].members.contains(&item));
+    assert!(library.checked_path(item)?.ends_with("first.txt"));
+    Ok(())
+}
+
+#[test]
+fn exclusions_apply_to_nested_and_virtual_entries_and_persist() -> Result<()> {
+    let f = Fixture::new()?;
+    for path in [
+        "cache/private.txt",
+        "work/CACHE/never.txt",
+        "work/sub/keep",
+        "work/sub/clip1.tmp",
+        "work/keep",
+        "upper.JpG",
+        "keep",
+    ] {
+        let target = f.root.join(path);
+        fs::create_dir_all(target.parent().unwrap())?;
+        fs::write(target, b"data")?;
+    }
+    let mut zip = ZipWriter::new(fs::File::create(f.root.join("archive.zip"))?);
+    for name in [
+        "cache/test",
+        "folder/clip2.tmp",
+        "folder/example.jpg",
+        "folder/ok",
+    ] {
+        zip.start_file(name, SimpleFileOptions::default())?;
+        zip.write_all(b"data")?;
+    }
+    zip.finish()?;
+    let options = ScanOptions {
+        auto_refresh: true,
+        ..Default::default()
+    };
+    let rules = "cache, *.jpg, clip?.tmp, work/sub/keep";
+    let catalog = f.library.scan_with_exclusions(
+        &f.root,
+        options,
+        rules,
+        &AtomicBool::new(false),
+        |_, _| {},
+    )?;
+    assert_eq!(catalog.count, 7);
+    let reload = Library::open(&f.library.dir)?.catalogs()?.remove(0);
+    assert_eq!(reload.exclusions, rules);
+    assert!(reload.options.auto_refresh);
+    let refreshed = f
+        .library
+        .scan(&f.root, options, &AtomicBool::new(false), |_, _| {})?;
+    assert_eq!(refreshed.count, catalog.count);
+    let items = f.library.items()?;
+    for path in [
+        "keep",
+        "work",
+        "work/keep",
+        "work/sub",
+        "archive.zip",
+        "archive.zip/folder",
+        "archive.zip/folder/ok",
+    ] {
+        assert!(
+            items.iter().any(|i| i.path == Path::new(path)),
+            "missing {path}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn checksum_verification_detects_changes_without_replacing_baseline() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::create_dir(f.root.join("folder"))?;
+    for path in ["one", "folder/two", "missing", "same"] {
+        fs::write(f.root.join(path), "abc")?;
+    }
+    let options = ScanOptions {
+        checksums: true,
+        previews: false,
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let catalog = f.library.scan(&f.root, options, &cancel, |_, _| {})?;
+    assert_eq!(f.library.verify(catalog.id, &cancel, |_, _| {})?.matched, 4);
+    let baseline = f.library.items()?;
+    assert!(
+        baseline
+            .iter()
+            .filter(|i| i.kind != Kind::Folder)
+            .all(|i| i.checksum.as_deref()
+                == Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+    );
+    fs::write(f.root.join("one"), "xyz")?;
+    fs::remove_file(f.root.join("missing"))?;
+    let result = f.library.verify(catalog.id, &cancel, |_, _| {})?;
+    assert_eq!(
+        (
+            result.matched,
+            result.changed,
+            result.missing,
+            result.unchecked,
+            result.unreadable
+        ),
+        (2, 1, 1, 0, 0)
+    );
+    assert_eq!(result.issues.len(), 2);
+    assert!(
+        f.library
+            .verify(catalog.id, &cancel, |_, _| cancel
+                .store(true, Ordering::Relaxed))
+            .is_err()
+    );
+    cancel.store(false, Ordering::Relaxed);
+    assert_eq!(f.library.verify(catalog.id, &cancel, |_, _| {})?.changed, 1);
+    let refreshed = f.library.refresh(&catalog, &cancel, |_, _| {})?;
+    assert_eq!(
+        f.library.verify(refreshed.id, &cancel, |_, _| {})?.matched,
+        3
+    );
+    f.scan()?;
+    assert_eq!(
+        f.library.verify(catalog.id, &cancel, |_, _| {})?.unchecked,
+        3
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn verification_and_access_reject_replaced_parent_symlinks() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new()?;
+    let folder = f.root.join("folder");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("sample"), "abc")?;
+    let options = ScanOptions {
+        checksums: true,
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let catalog = f.library.scan(&f.root, options, &cancel, |_, _| {})?;
+    let id = f
+        .library
+        .items()?
+        .iter()
+        .find(|i| i.checksum.is_some())
+        .unwrap()
+        .id;
+    assert!(f.library.checked_path(id).is_ok());
+    let elsewhere = f.home.join("outside");
+    fs::rename(&folder, &elsewhere)?;
+    symlink(&elsewhere, &folder)?;
+    assert!(f.library.checked_path(id).is_err());
+    assert!(
+        f.library
+            .set_finder_tags(id, "danger", 0, &Default::default())
+            .is_err()
+    );
+    let result = f.library.verify(catalog.id, &cancel, |_, _| {})?;
+    assert_eq!(result.unreadable, 1);
+    assert_eq!(result.matched, 0);
+    Ok(())
+}
+
+#[test]
+fn absent_annotations_and_memberships_return_only_with_matching_files() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("keep"), "always here")?;
+    fs::write(f.root.join("temporarily-excluded"), "review me")?;
+    fs::write(f.root.join("missing"), "only in collection")?;
+    f.scan()?;
+    let before = f.library.items()?;
+    let find = |path: &str| {
+        before
+            .iter()
+            .find(|i| i.path == Path::new(path))
+            .unwrap()
+            .id
+    };
+    let (annotated, member) = (find("temporarily-excluded"), find("missing"));
+    f.library.annotate(annotated, 5, true, "work", "remember")?;
+    f.library
+        .edit_collection(&CollectionEdit::Create("Saved".into()), [annotated, member])?;
+    let offline = f.home.join("away");
+    fs::rename(f.root.join("missing"), &offline)?;
+    let cancel = AtomicBool::new(false);
+    let limited = f.library.scan_with_exclusions(
+        &f.root,
+        Default::default(),
+        "temporarily-*",
+        &cancel,
+        |_, _| {},
+    )?;
+    assert_eq!(limited.count, 1);
+    let library = Library::open(&f.library.dir)?;
+    assert!(library.snapshot()?.2[0].members.is_empty());
+    assert!(library.annotate(annotated, 0, false, "", "").is_err());
+    fs::write(f.root.join("missing"), "other file")?;
+    library.refresh(&limited, &cancel, |_, _| {})?;
+    assert!(library.snapshot()?.2[0].members.is_empty());
+    fs::rename(&offline, f.root.join("reappeared"))?;
+    let restored =
+        library.scan_with_exclusions(&f.root, Default::default(), "", &cancel, |_, _| {})?;
+    let (_, items, collections) = library.snapshot()?;
+    let kept = items.iter().find(|i| i.id == annotated).unwrap();
+    assert_eq!(kept.note, "remember");
+    assert!(kept.favorite);
+    assert_eq!(collections[0].members.len(), 2);
+    assert!(collections[0].members.contains(&member));
+    assert_eq!(
+        items.iter().find(|i| i.id == member).unwrap().path,
+        Path::new("reappeared")
+    );
+    library.scan_with_exclusions(
+        &f.root,
+        Default::default(),
+        "temporarily-*, reappeared",
+        &cancel,
+        |_, _| {},
+    )?;
+    let db = library.connect()?;
+    let count = || -> Result<usize> {
+        Ok(db.query_row("SELECT count(*) FROM retained", [], |r| r.get(0))?)
+    };
+    assert_eq!(count()?, 2);
+    library.remove(restored.id)?;
+    assert_eq!(count()?, 0);
+    Ok(())
+}
+
+#[test]
+fn explicit_reconnect_to_copied_files_requires_unique_equal_digest_to_reuse_identity() -> Result<()>
+{
+    let f = Fixture::new()?;
+    let other = f.home.join("other");
+    fs::create_dir(&other)?;
+    for (path, old, new) in [
+        ("unique", "abc", "abc"),
+        ("replacement", "xyz", "ABC"),
+        ("dup1", "same", "same"),
+        ("dup2", "same", "same"),
+    ] {
+        fs::write(f.root.join(path), old)?;
+        fs::write(other.join(path), new)?;
+    }
+    let cancel = AtomicBool::new(false);
+    let options = ScanOptions {
+        checksums: true,
+        ..Default::default()
+    };
+    let original = f.library.scan(&f.root, options, &cancel, |_, _| {})?;
+    let before = f.library.items()?;
+    for item in &before {
+        f.library.annotate(item.id, 5, true, "important", "old")?;
+    }
+    f.library
+        .relink(&f.library.check_relink(original.id, &other)?)?;
+    f.library.scan(&other, options, &cancel, |_, _| {})?;
+    for item in f.library.items()? {
+        let old = before.iter().find(|i| i.path == item.path).unwrap();
+        if item.path == Path::new("unique") {
+            assert_eq!(item.id, old.id);
+            assert_eq!(item.note, "old");
+        } else {
+            assert_ne!(item.id, old.id);
+            assert!(item.note.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unreadable_archive_does_not_discard_original_contents() -> Result<()> {
+    let f = Fixture::new()?;
+    let path = f.root.join("work.zip");
+    let mut zip = ZipWriter::new(fs::File::create(&path)?);
+    zip.start_file("draft", SimpleFileOptions::default())?;
+    zip.write_all(b"file")?;
+    zip.finish()?;
+    f.scan()?;
+    let id = f.library.items()?.iter().find(|i| i.archived).unwrap().id;
+    f.library.annotate(id, 4, true, "", "Keep")?;
+    fs::write(path, b"truncated")?;
+    assert!(f.scan().is_err());
+    let previous = f.library.items()?;
+    assert_eq!(previous.iter().find(|i| i.id == id).unwrap().note, "Keep");
+    Ok(())
+}
+
+#[test]
+fn weak_and_duplicated_drive_identities_are_never_automatic() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("sample"), "test")?;
+    let original = f.scan()?;
+    let second = f.home.join("second");
+    fs::create_dir(&second)?;
+    f.library.scan(
+        &second,
+        Default::default(),
+        &AtomicBool::new(false),
+        |_, _| {},
+    )?;
+    let db = f.library.connect()?;
+    db.execute(
+        "UPDATE catalogs SET auto_refresh=1, identity='uuid:copied-volume'",
+        [],
+    )?;
+    assert!(
+        f.library
+            .catalogs()?
+            .iter()
+            .all(|catalog| !catalog.can_auto_refresh())
+    );
+    db.execute(
+        "UPDATE catalogs SET identity='weak:fallback' WHERE id=?",
+        [original.id],
+    )?;
+    let indexed = f.library.catalogs()?;
+    assert!(!indexed[0].can_auto_refresh());
+    assert!(indexed[1].can_auto_refresh());
+    Ok(())
+}
+
+#[test]
+fn same_path_digest_restores_only_an_unoccupied_unique_retained_file_without_keys() -> Result<()> {
+    let f = Fixture::new()?;
+    for name in [
+        "returning",
+        "changed",
+        "occupied",
+        "duplicate-a",
+        "duplicate-b",
+    ] {
+        let content = if name.starts_with("duplicate") {
+            "duplicate"
+        } else {
+            name
+        };
+        fs::write(f.root.join(name), content)?;
+    }
+    let options = ScanOptions {
+        checksums: true,
+        previews: false,
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let catalog = f.library.scan(&f.root, options, &cancel, |_, _| {})?;
+    let original = f.library.items()?;
+    let ids = original.iter().map(|i| i.id);
+    f.library
+        .edit_collection(&CollectionEdit::Create("Review".into()), ids)?;
+    for item in &original {
+        f.library.annotate(item.id, 4, true, "work", "remember")?;
+    }
+    // Simulate a filesystem without stable file IDs on any test host.
+    // Save the rows that the next full scan would stage before exclusions.
+    let mut db = f.library.connect()?;
+    db.execute_batch(
+        "UPDATE items SET file_key=NULL;
+         CREATE TEMP TABLE staged AS SELECT * FROM items;",
+    )?;
+    fs::write(f.root.join("occupied"), "different occupant")?;
+    f.library.scan_with_exclusions(
+        &f.root,
+        options,
+        "returning,changed,duplicate-*",
+        &cancel,
+        |_, _| {},
+    )?;
+    assert!(f.library.snapshot()?.2[0].members.is_empty());
+    db.execute(
+        "UPDATE staged SET checksum=lower(hex(zeroblob(32))) WHERE path=?",
+        [encode(Path::new("changed"))],
+    )?;
+    let tx = db.transaction()?;
+    reconcile::apply(&tx, catalog.id, false)?;
+    tx.commit()?;
+    let (_, items, collections) = f.library.snapshot()?;
+    let returned = original
+        .iter()
+        .find(|i| i.path == Path::new("returning"))
+        .unwrap();
+    assert_eq!(collections[0].members.len(), 1);
+    assert!(collections[0].members.contains(&returned.id));
+    let item = items.iter().find(|i| i.id == returned.id).unwrap();
+    assert_eq!(item.note, "remember");
+    assert_eq!(items.iter().filter(|item| item.favorite).count(), 1);
+    Ok(())
+}

@@ -132,7 +132,7 @@ impl Workspace {
     }
 
     pub(super) fn catalog_details(&self, cx: &Cx) -> Div {
-        let mut panel = dialogs::modal("Catalog information", cx).w(px(494.));
+        let mut panel = dialogs::modal("Catalog information", cx).w(px(526.));
         let Some(source) = self.source() else {
             return panel;
         };
@@ -151,7 +151,14 @@ impl Workspace {
         if opts.hidden {
             options.push("Hidden files".into());
         }
+        if opts.checksums {
+            options.push("SHA-256".into());
+        }
+        if opts.auto_refresh {
+            options.push("On mount".into());
+        }
         panel = panel
+            .gap(px(11.))
             .child(
                 row()
                     .gap(px(11.))
@@ -162,6 +169,44 @@ impl Workspace {
             )
             .child(source_path(&source.root, cx))
             .child(line());
+        if let (Some(total), Some(free)) = (source.capacity, source.available) {
+            let used = 1.0 - (free as f32 / total.max(1) as f32).clamp(0., 1.);
+            panel = panel.child(
+                col()
+                    .gap(px(6.))
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(bold(
+                                format!("{} free of {}", byte_size(free), byte_size(total)),
+                                12.,
+                                TEXT,
+                            ))
+                            .child(label("At last scan", 11.5, FAINT)),
+                    )
+                    .child(
+                        row()
+                            .h(px(6.))
+                            .w_full()
+                            .bg(rgb(BASE))
+                            .rounded(px(3.))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(used))
+                                    .rounded(px(3.))
+                                    .bg(rgb(if used > 0.95 { GOLD } else { BLUE })),
+                            ),
+                    ),
+            );
+        }
+        let card = self
+            .prefs
+            .tree
+            .cards
+            .get(&source.id)
+            .cloned()
+            .unwrap_or_default();
         for (label_key, value) in [
             ("Last scan", date(source.scanned, true)),
             (
@@ -170,12 +215,34 @@ impl Workspace {
             ),
             ("Skipped", source.skipped.to_string()),
             ("Scan options", options.join("  ·  ")),
+            (
+                "Drive ID",
+                if source.can_auto_refresh() {
+                    "Recorded".into()
+                } else if source.identity.is_some() {
+                    "Limited · Manual refresh only".into()
+                } else {
+                    "Refresh to verify this source".into()
+                },
+            ),
+            ("Exclusions", source.exclusions.clone()),
+            ("Folder", card.folder),
+            ("Location", card.location),
+            ("Notes", card.notes),
         ] {
+            if value.is_empty() {
+                continue;
+            }
             panel = panel.child(
                 row()
                     .gap(px(8.))
                     .child(label(label_key, 12., FAINT).w(px(86.)))
-                    .child(label(value, 12., TEXT).flex_1()),
+                    .child(
+                        label(value.clone(), 12., TEXT)
+                            .flex_1()
+                            .id(label_key)
+                            .tooltip(move |_, cx| cx.new(|_| Tip(value.clone())).into()),
+                    ),
             );
         }
         panel.child(line()).child(
@@ -188,6 +255,10 @@ impl Workspace {
                 .child(
                     button("relink", "Reconnect…", "drive", false)
                         .on_click(click(Cmd::RelinkCatalog, cx)),
+                )
+                .child(
+                    button("catalog-card", "Organize…", "folder", false)
+                        .on_click(click(Cmd::Library(library::Action::Card), cx)),
                 )
                 .child(div().flex_1())
                 .child(

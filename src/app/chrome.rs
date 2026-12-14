@@ -62,7 +62,20 @@ pub(super) fn nav(
 
 impl Workspace {
     fn title(&self) -> String {
-        match &self.loc.scope {
+        self.scope_title(&self.loc.scope)
+    }
+    pub(super) fn scope_title(&self, scope: &Scope) -> String {
+        match scope {
+            Scope::VerifiedCopies => "Verified Duplicates".into(),
+            Scope::Catalogs(ids) => {
+                if ids.len() == 1 {
+                    self.index
+                        .source(ids[0])
+                        .map_or_else(|| "Missing catalog".into(), |s| s.name.clone())
+                } else {
+                    format!("{} catalogs", ids.len())
+                }
+            }
             Scope::All => "All Items".into(),
             Scope::Favorites => "Favorites".into(),
             Scope::Recent => "Recent Files".into(),
@@ -115,7 +128,17 @@ impl Workspace {
                 MouseButton::Left,
                 cx.listener(|s, _, w, cx| s.search.focus_handle(cx).focus(w, cx)),
             )
-            .child(glyph("search", 16., SOFT))
+            .child(
+                icon_btn(
+                    "scope-picker-button",
+                    "search",
+                    "Choose catalogs to search",
+                    matches!(self.loc.scope, Scope::Catalogs(_)),
+                )
+                .size(px(23.))
+                .debug_selector(|| "scope-picker-button".into())
+                .on_click(click(Cmd::Searches(searches::Action::Choose), cx)),
+            )
             .child(div().min_w_0().flex_1().child(self.search.clone()))
             .when(self.loc.search.is_empty(), |e| {
                 e.child(label(if is_mac { "⌘ F" } else { "Ctrl F" }, 11., FAINT).flex_none())
@@ -125,8 +148,8 @@ impl Workspace {
                     icon_btn(
                         "save-search",
                         "bookmark",
-                        "Toggle saved search",
-                        self.prefs.saved.contains(&self.loc.search),
+                        "Save or edit this search",
+                        self.prefs.saved_here(&self.loc).is_some(),
                     )
                     .debug_selector(|| "save-search".into())
                     .size(px(23.))
@@ -359,14 +382,18 @@ impl Workspace {
         );
         if let Some(p) = &self.progress {
             let (n, path) = p.status.clone();
-            let cancelling = p.cancel.load(Ordering::Relaxed);
+            let cancelling = p.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
             return bar
                 .child(
                     bold(
                         if cancelling {
                             "Canceling…".into()
                         } else {
-                            format!("Scanning  ·  {n} items")
+                            format!(
+                                "{}  ·  {n} {}",
+                                p.verb,
+                                if n == 1 { "item" } else { "items" }
+                            )
                         },
                         12.,
                         ACCENT,
@@ -374,10 +401,18 @@ impl Workspace {
                     .flex_none(),
                 )
                 .child(label(path, 12., SOFT).flex_1().text_ellipsis_start())
-                .child(
-                    icon_btn("cancel-scan", "close", "Cancel scan", false)
-                        .on_click(click(Cmd::Cancel, cx)),
-                );
+                .when(p.cancel.is_some(), |e| {
+                    e.child(
+                        icon_btn("cancel-scan", "close", "Cancel task", false)
+                            .on_click(click(Cmd::Cancel, cx)),
+                    )
+                });
+        }
+        if self.verification.is_some() {
+            bar = bar.child(
+                icon_btn("last-report", "check", "Last checksum report", false)
+                    .on_click(click(Cmd::Show(Dialog::Verification), cx)),
+            );
         }
         let count = self.results.len();
         if self.history.busy || self.loading || self.query.is_some() {
@@ -511,6 +546,23 @@ impl Workspace {
                 })
                 .child(div().h(px(60.)));
         }
+        if let Scope::Folder(id, path) = &self.loc.scope
+            && !path.as_os_str().is_empty()
+            && !self.index.contains_folder(*id, path)
+        {
+            return base
+                .child(glyph("folder", 36., FAINT))
+                .child(bold("Folder missing from this snapshot", 16., TEXT))
+                .child(label(
+                    "It may have moved or been excluded from the scan.",
+                    12.,
+                    SOFT,
+                ))
+                .child(
+                    button("missing-up", "Go to enclosing folder", "up", false)
+                        .on_click(click(Cmd::Up, cx)),
+                );
+        }
         let (key, title, hint) = if !self.loc.search.is_empty() {
             (
                 "search",
@@ -528,6 +580,11 @@ impl Workspace {
                     "collection",
                     "This collection is empty",
                     "Select items in any catalog, then choose Add to collection.",
+                ),
+                Scope::VerifiedCopies => (
+                    "check",
+                    "No verified duplicates",
+                    "Enable SHA-256 when scanning to compare file contents.",
                 ),
                 Scope::Copies => (
                     "copy",
@@ -591,6 +648,7 @@ impl Render for Workspace {
             .when(right, |v| v.child(self.inspector(cx)));
         col()
             .id("root")
+            .key_context("Workspace")
             .relative()
             .size_full()
             .overflow_hidden()
@@ -656,7 +714,14 @@ impl Render for Workspace {
                 self.notice.clone().filter(|_| {
                     matches!(
                         self.dialog,
-                        None | Some(Dialog::RenameSource(_) | Dialog::NameCollection(..))
+                        None | Some(
+                            Dialog::RenameSource(_)
+                                | Dialog::NameCollection(..)
+                                | Dialog::Library(_)
+                                | Dialog::Searches(_)
+                                | Dialog::FinderTags(..)
+                                | Dialog::Metadata(_)
+                        )
                     )
                 }),
                 |v, msg| {

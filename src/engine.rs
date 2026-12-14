@@ -1,4 +1,5 @@
-//! A catalog is a local snapshot. Reading and annotating it never touches a source disk.
+//! Catalog queries and local annotations use a snapshot. Original-file actions
+//! validate the source separately before accessing it or writing Finder tags.
 
 use std::{
     fs,
@@ -12,29 +13,34 @@ use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::media::{Kind, clean_cached_exif};
 
+mod checksums;
+mod identity;
+mod integrity;
 mod scan;
 mod sources;
+pub use integrity::Verification;
 pub use sources::Relink;
 mod organize;
+mod reconcile;
 pub use organize::{Annotation, Collection, CollectionEdit};
 #[cfg(test)]
 mod tests;
 
 // Store paths as native bytes. Two non-UTF-8 filenames can have identical display strings.
 #[cfg(unix)]
-fn encode(path: &Path) -> &[u8] {
+pub fn encode(path: &Path) -> &[u8] {
     use std::os::unix::ffi::OsStrExt;
     path.as_os_str().as_bytes()
 }
 
 #[cfg(unix)]
-fn decode(bytes: Vec<u8>) -> PathBuf {
+pub fn decode(bytes: Vec<u8>) -> PathBuf {
     use std::{ffi::OsString, os::unix::ffi::OsStringExt};
     OsString::from_vec(bytes).into()
 }
 
 #[cfg(windows)]
-fn encode(path: &Path) -> Vec<u8> {
+pub fn encode(path: &Path) -> Vec<u8> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str()
         .encode_wide()
@@ -43,7 +49,7 @@ fn encode(path: &Path) -> Vec<u8> {
 }
 
 #[cfg(windows)]
-fn decode(bytes: Vec<u8>) -> PathBuf {
+pub fn decode(bytes: Vec<u8>) -> PathBuf {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
     let units = bytes
         .chunks_exact(2)
@@ -62,6 +68,8 @@ pub struct ScanOptions {
     pub hidden: bool,
     pub previews: bool,
     pub archives: bool,
+    pub checksums: bool,
+    pub auto_refresh: bool,
     /// One includes only the direct children of the source. None scans every level.
     pub max_depth: Option<usize>,
 }
@@ -72,6 +80,8 @@ impl Default for ScanOptions {
             hidden: false,
             previews: true,
             archives: true,
+            checksums: false,
+            auto_refresh: false,
             max_depth: None,
         }
     }
@@ -89,6 +99,13 @@ pub struct Catalog {
     pub bytes: u64,
     pub skipped: usize,
     pub options: ScanOptions,
+    pub exclusions: String,
+    pub identity: Option<String>,
+    pub(crate) identity_conflict: bool,
+    pub(crate) revision: i64,
+    /// Volume capacity and available space in bytes at the last scan.
+    pub capacity: Option<u64>,
+    pub available: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -108,6 +125,10 @@ pub struct Item {
     pub tags: String,
     pub note: String,
     pub archived: bool,
+    /// SHA-256 of this regular file at the last checksum scan.
+    pub checksum: Option<String>,
+    pub finder_tags: String,
+    pub finder_color: u8,
 }
 
 impl Library {
@@ -117,7 +138,7 @@ impl Library {
         let library = Self {
             dir: data_dir.canonicalize()?,
         };
-        let db = library.connect()?;
+        let mut db = library.connect()?;
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS catalogs (
@@ -145,6 +166,44 @@ impl Library {
              );",
         )?;
         db.execute_batch(organize::SCHEMA)?;
+        db.execute_batch(reconcile::SCHEMA)?;
+        // Additive and atomic so opening an older library keeps item IDs,
+        // annotations and collections intact. NULL identities need enrollment.
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (table, columns) in [
+            (
+                "catalogs",
+                &[
+                    ("checksums", "INTEGER NOT NULL DEFAULT 0"),
+                    ("auto_refresh", "INTEGER NOT NULL DEFAULT 0"),
+                    ("relinked", "INTEGER NOT NULL DEFAULT 0"),
+                    ("exclusions", "TEXT NOT NULL DEFAULT ''"),
+                    ("identity", "TEXT"),
+                    ("capacity", "INTEGER"),
+                    ("available", "INTEGER"),
+                ][..],
+            ),
+            (
+                "items",
+                &[
+                    ("file_key", "TEXT"),
+                    ("checksum", "TEXT"),
+                    ("finder_tags", "TEXT NOT NULL DEFAULT ''"),
+                    ("finder_color", "INTEGER NOT NULL DEFAULT 0"),
+                ][..],
+            ),
+        ] {
+            let existing = tx
+                .prepare(&format!("PRAGMA table_info({table})"))?
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for &(column, kind) in columns {
+                if !existing.iter().any(|name| name == column) {
+                    tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+                }
+            }
+        }
+        tx.commit()?;
         Ok(library)
     }
 
@@ -175,7 +234,9 @@ impl Library {
 
     fn read_catalogs(db: &Connection) -> Result<Vec<Catalog>> {
         let mut statement = db.prepare(
-            "SELECT id,root,scanned,item_count,bytes,skipped,hidden,previews,archives,max_depth,n.name
+            "SELECT id,root,scanned,item_count,bytes,skipped,hidden,previews,archives,max_depth,n.name,
+                    checksums,auto_refresh,exclusions,identity,capacity,available,
+                    COUNT(*) OVER (PARTITION BY identity)>1,revision
              FROM catalogs LEFT JOIN catalog_names n ON catalogs.id=n.catalog_id ORDER BY id",
         )?;
         let rows = statement.query_map([], |row| {
@@ -195,7 +256,15 @@ impl Library {
                     previews: row.get(7)?,
                     archives: row.get(8)?,
                     max_depth: row.get(9)?,
+                    checksums: row.get(11)?,
+                    auto_refresh: row.get(12)?,
                 },
+                exclusions: row.get(13)?,
+                identity: row.get(14)?,
+                capacity: row.get(15)?,
+                available: row.get(16)?,
+                identity_conflict: row.get(17)?,
+                revision: row.get(18)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -208,7 +277,7 @@ impl Library {
     fn read_items(&self, db: &Connection) -> Result<Vec<Item>> {
         let mut statement = db.prepare(
             "SELECT id,catalog_id,path,folder,size,modified,created,thumbnail,details,
-                    rating,favorite,tags,note,archived FROM items",
+                    rating,favorite,tags,note,archived,checksum,finder_tags,finder_color FROM items",
         )?;
         let rows = statement.query_map([], |row| {
             let path = decode(row.get(2)?);
@@ -235,6 +304,9 @@ impl Library {
                 tags: row.get(11)?,
                 note: row.get(12)?,
                 archived: row.get(13)?,
+                checksum: row.get(14)?,
+                finder_tags: row.get(15)?,
+                finder_color: row.get(16)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -247,7 +319,44 @@ impl Library {
         cancel: &AtomicBool,
         progress: impl Fn(usize, &Path),
     ) -> Result<Catalog> {
-        scan::run(self, root, options, cancel, &progress)
+        scan::run(self, root, options, None, None, cancel, &progress)
+    }
+
+    pub fn scan_with_exclusions(
+        &self,
+        root: &Path,
+        options: ScanOptions,
+        exclusions: &str,
+        cancel: &AtomicBool,
+        progress: impl Fn(usize, &Path),
+    ) -> Result<Catalog> {
+        scan::run(
+            self,
+            root,
+            options,
+            Some(exclusions),
+            None,
+            cancel,
+            &progress,
+        )
+    }
+
+    /// Refresh exactly this catalog, never create another if the path changes.
+    pub fn refresh(
+        &self,
+        catalog: &Catalog,
+        cancel: &AtomicBool,
+        progress: impl Fn(usize, &Path),
+    ) -> Result<Catalog> {
+        scan::run(
+            self,
+            &catalog.root,
+            catalog.options,
+            Some(&catalog.exclusions),
+            Some(catalog),
+            cancel,
+            &progress,
+        )
     }
 
     pub fn annotate(
