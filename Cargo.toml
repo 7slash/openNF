@@ -14,7 +14,7 @@ gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit", 
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "tiff", "bmp", "ico", "webp", "exr", "hdr", "pnm", "tga", "qoi"] }
 kamadak-exif = "0.6.2"
 lofty = "0.26"
-rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint", "backup"] }
 unicode-segmentation = "1"
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 

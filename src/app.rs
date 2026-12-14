@@ -87,6 +87,7 @@ impl Mode {
     }
 }
 pub struct Settings {
+    pub(crate) storage: Option<crate::storage::Storage>,
     db: Connection,
     saved: Vec<searches::Saved>,
     tree: library::Tree,
@@ -100,7 +101,12 @@ impl Settings {
         )?;
         let saved = searches::Saved::migrate(&mut db)?;
         let tree = library::Tree::load(&db)?;
-        Ok(Self { db, saved, tree })
+        Ok(Self {
+            db,
+            saved,
+            tree,
+            storage: None,
+        })
     }
     fn get(&self, key: &str) -> String {
         self.db
@@ -347,6 +353,7 @@ impl Workspace {
         let desc = prefs.get("desc") == "true";
         let zoom = prefs.get("zoom").parse().unwrap_or(2).clamp(0, 5);
         let inspector = prefs.get("inspector") != "false";
+        let storage_error = prefs.storage.as_ref().is_some_and(|s| s.error.is_some());
         let mut app = Self {
             lib,
             collapsed: prefs.get("sections").parse().unwrap_or(0),
@@ -399,7 +406,7 @@ impl Workspace {
             search,
             tag,
             note,
-            dialog: None,
+            dialog: storage_error.then_some(Dialog::Settings(settings::Section::Storage)),
             notice: None,
             notice_serial: 0,
             quit_after_save: false,

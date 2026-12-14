@@ -7,6 +7,7 @@ pub(super) enum Section {
     General,
     Browsing,
     Scanning,
+    Storage,
     Reset,
 }
 
@@ -16,6 +17,7 @@ impl Section {
             Self::General => "General",
             Self::Browsing => "Browsing",
             Self::Scanning => "Scanning",
+            Self::Storage => "Storage",
             Self::Reset => "Reset settings?",
         }
     }
@@ -155,6 +157,7 @@ fn navigation(section: Section, cx: &Cx) -> Div {
         (Section::General, "sidebar"),
         (Section::Browsing, "grid"),
         (Section::Scanning, "drive"),
+        (Section::Storage, "folder"),
     ] {
         let active = tab == section;
         let name = tab.title();
@@ -223,6 +226,7 @@ impl Workspace {
             Section::General => self.general_settings(cx),
             Section::Browsing => self.browsing_settings(cx),
             Section::Scanning => self.scan_settings(cx),
+            Section::Storage => self.storage_settings(cx),
             Section::Reset => reset_panel(),
         };
         let footer = row()
@@ -287,12 +291,85 @@ impl Workspace {
                 col()
                     .h_full()
                     .flex_1()
+                    .min_w_0()
                     .px(px(23.))
                     .child(title)
                     .child(content.flex_1())
                     .child(actions),
             );
         div().child(panel)
+    }
+
+    fn storage_settings(&self, cx: &Cx) -> Div {
+        let Some(storage) = &self.prefs.storage else {
+            return col();
+        };
+        let panel = col()
+            .gap(px(10.))
+            .w_full()
+            .whitespace_normal()
+            .id("storage-scroll")
+            .overflow_y_scroll()
+            .child(bold("Current data folder", 13., TEXT))
+            .child(dialogs::body(storage.active.display().to_string()));
+        if storage.overridden() {
+            return col().child(panel.child(dialogs::body("OPENNF_DATA_DIR sets this location. Unset it and restart to use the saved location.")));
+        }
+        let mut panel = panel.child(dialogs::body("Choose an empty folder outside your catalog sources. On next launch, openNF will copy catalogs, previews and settings there. The old copy stays in place.").w_full().flex_none().debug_selector(|| "storage-description".into()))
+            .child(row().child(control(button("storage-choose", "Choose Folder…", "folder", false), "Choose Folder")
+                .on_click(cx.listener(|s, _, _, cx| s.choose_storage(cx)))));
+        if let Some(path) = &storage.pending {
+            panel = panel
+                .child(bold("After restart", 13., TEXT))
+                .child(dialogs::body(path.display().to_string()))
+                .child(
+                    row().child(
+                        control(
+                            button("storage-cancel", "Cancel Change", "", false),
+                            "Cancel Change",
+                        )
+                        .on_click(cx.listener(|s, _, _, cx| s.schedule_storage(None, cx))),
+                    ),
+                );
+        }
+        if let Some(error) = &storage.error {
+            panel = panel.child(dialogs::body(error.clone()).text_color(rgb(0xffaa99)));
+        }
+        col().min_h_0().child(panel.min_h_0().flex_1())
+    }
+
+    fn schedule_storage(&mut self, path: Option<&Path>, cx: &mut Cx) {
+        if let Some(storage) = &mut self.prefs.storage {
+            storage.error = storage.schedule(path).err().map(|e| format!("{e:#}"));
+            cx.notify();
+        }
+    }
+
+    fn choose_storage(&self, cx: &mut Cx) {
+        let request = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose empty folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |s, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.first() {
+                        s.schedule_storage(Some(path), cx);
+                    }
+                }
+                Ok(Err(e)) => {
+                    if let Some(storage) = &mut s.prefs.storage {
+                        storage.error = Some(format!("Could not open the folder picker. {e}"));
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            });
+        })
+        .detach();
     }
 
     fn general_settings(&self, cx: &Cx) -> Div {
@@ -592,7 +669,8 @@ mod tests {
             .db
             .execute("INSERT INTO searches(query) VALUES('kind:image')", [])
             .unwrap();
-        let prefs = Settings::open(&home.0).unwrap();
+        let mut prefs = Settings::open(&home.0).unwrap();
+        prefs.storage = Some(crate::storage::Storage::load(&home.0).unwrap());
         prefs.set("unrelated", "untouched");
         let (view, cx) = cx.add_window_view(|w, cx| Workspace::new(lib, prefs, w, cx));
         cx.simulate_resize(size(px(870.), px(560.)));
@@ -647,6 +725,21 @@ mod tests {
                 }
             );
             assert_eq!(app.defaults, defaults(&saved));
+        });
+        press(cx, "settings-Storage");
+        let description = cx.debug_bounds("storage-description").unwrap();
+        assert!(description.size.height >= px(38.), "{description:?}");
+        for id in ["settings-Close", "settings-Done", "storage-description"] {
+            assert!(cx.debug_bounds(id).unwrap().right() <= px(750.), "{id}");
+        }
+        press(cx, "settings-Choose Folder");
+        let dest = Sandbox(home.0.with_extension("destination"));
+        std::fs::create_dir(&dest.0).unwrap();
+        cx.simulate_path_prompt_response(|_| Some(vec![dest.0.clone()]));
+        cx.run_until_parked();
+        press(cx, "settings-Cancel Change");
+        view.read_with(cx, |app, _| {
+            assert!(app.prefs.storage.as_ref().unwrap().pending.is_none())
         });
         assert_eq!(saved.get("mode"), "list");
         assert_eq!(saved.get("compact"), "true");
