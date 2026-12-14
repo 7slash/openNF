@@ -2,16 +2,14 @@
 
 mod app;
 mod input;
+mod storage;
 mod style;
 use app::Workspace;
 use gpui::{prelude::*, *};
 use opennf::engine::Library;
 use std::{env, path::PathBuf};
 
-fn data_path() -> anyhow::Result<PathBuf> {
-    if let Some(path) = env::var_os("OPENNF_DATA_DIR").filter(|p| !p.is_empty()) {
-        return Ok(path.into());
-    }
+fn default_path() -> anyhow::Result<PathBuf> {
     #[cfg(target_os = "windows")]
     let dir = env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(target_os = "macos")]
@@ -40,9 +38,11 @@ fn bindings(cx: &mut App) {
     Workspace::bind_menus(cx);
 }
 fn main() -> anyhow::Result<()> {
-    let dir = data_path()?;
-    let lib = Library::open(&dir)?;
-    let prefs = app::Settings::open(&dir)?;
+    let storage = storage::Storage::open()?;
+    let dir = &storage.active;
+    let lib = Library::open(dir)?;
+    let mut prefs = app::Settings::open(dir)?;
+    prefs.storage = Some(storage);
     #[cfg(all(feature = "visual-test", target_os = "macos"))]
     if let Some(out) = env::var_os("OPENNF_RENDER") {
         return app::render_test(lib, prefs, PathBuf::from(out));

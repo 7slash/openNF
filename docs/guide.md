@@ -152,6 +152,12 @@ The local data directory contains `catalog.sqlite3`, `preferences.sqlite3` and `
 | Windows | `%LOCALAPPDATA%\openNF` |
 | Linux | `$XDG_DATA_HOME/openNF` or `~/.local/share/openNF` |
 
-Set `OPENNF_DATA_DIR` to use a separate directory. Choose a location outside the folders you plan to scan and outside your Git checkout. Keep backups and CSV exports private too.
+To change where openNF stores your library, go to **Settings → Storage → Choose Folder**. Select an empty, writable folder outside the current library and your catalog sources. Make sure it has room for the whole library. **Cancel Change** undoes the selection before you restart.
+
+Quit all copies of openNF and reopen the app. The first launch can take longer while openNF copies the databases and previews. Check **Current data folder** to confirm the switch. The old copy stays in place and no longer receives updates. Keep `location.sqlite3` in the default directory, even if you remove the old library files. It tells openNF where to find your data. Resetting preferences preserves this location.
+
+If copying fails, openNF keeps the original library active. A partial copy may remain in the destination. Pick a fresh empty folder to try again. If the active library is on an external drive, connect it before starting openNF.
+
+Set `OPENNF_DATA_DIR` to override the saved location. This disables the folder picker and leaves the saved location unchanged. Choose a location outside the folders you plan to scan and outside your Git checkout. Keep backups and CSV exports private too.
 
 The browser keeps the working index in memory, virtualizes rows, bounds the decoded preview cache and evaluates larger result sets on a background executor. Memory usage grows with the number of entries and the amount of extracted metadata.
