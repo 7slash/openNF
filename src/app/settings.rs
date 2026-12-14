@@ -1,5 +1,6 @@
 //! Live workspace preferences. Scan defaults apply only to new catalogs.
 use super::*;
+use opennf::media::PreviewMode;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Section {
@@ -38,6 +39,11 @@ pub(super) fn defaults(prefs: &Settings) -> ScanOptions {
         auto_refresh: prefs.get("scan_mount") == "true",
         hidden: prefs.get("scan_hidden").parse().unwrap_or(base.hidden),
         previews: prefs.get("scan_previews").parse().unwrap_or(base.previews),
+        preview_mode: prefs
+            .get("scan_preview_mode")
+            .parse()
+            .map(PreviewMode::from_value)
+            .unwrap_or_default(),
         archives: prefs.get("scan_archives").parse().unwrap_or(base.archives),
         max_depth: depth.filter(|n| DEPTHS.iter().any(|(level, _)| *level == Some(*n))),
     }
@@ -132,6 +138,75 @@ fn choice(title: &'static str, on: bool) -> Stateful<Div> {
         .cursor_pointer()
         .when(on, |v| v.bg(rgb(0x38496e)))
         .when(!on, |v| v.hover(|s| s.bg(rgb(0x30333d))))
+}
+
+// The scan dialog edits a draft. Only the Settings panel changes defaults.
+fn scan_strip<T: Copy + Eq + 'static>(
+    name: &'static str,
+    current: T,
+    items: [(T, &'static str); 4],
+    set: fn(&mut ScanOptions, T),
+    save: fn(&Settings, T),
+    cx: &Cx,
+) -> Stateful<Div> {
+    strip()
+        .id(name)
+        .role(Role::RadioGroup)
+        .aria_label(name)
+        .children(items.map(|(value, title)| {
+            let selected = current == value;
+            choice(title, selected)
+                .child(label(title, 12., if selected { TEXT } else { SOFT }))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    match &mut s.dialog {
+                        Some(Dialog::Configure(_, opts)) => set(opts, value),
+                        Some(Dialog::Settings(Section::Scanning)) => {
+                            set(&mut s.defaults, value);
+                            save(&s.prefs, value);
+                        }
+                        _ => return,
+                    }
+                    cx.notify();
+                }))
+        }))
+}
+
+pub(super) fn scan_depth(opts: ScanOptions, cx: &Cx) -> Stateful<Div> {
+    scan_strip(
+        "Scan depth",
+        opts.max_depth,
+        DEPTHS,
+        |o, depth| o.max_depth = depth,
+        |prefs, depth| prefs.set("scan_depth", &depth.unwrap_or(0).to_string()),
+        cx,
+    )
+}
+
+pub(super) fn preview_hint(opts: ScanOptions) -> &'static str {
+    if !opts.previews {
+        "Cache thumbnails, tags and short text excerpts."
+    } else if opts.preview_mode == PreviewMode::Embedded {
+        "Use a built-in preview or generate one up to 640 px."
+    } else {
+        "Generate previews up to the selected size on the longest edge."
+    }
+}
+
+pub(super) fn preview_sizes(opts: ScanOptions, cx: &Cx) -> Stateful<Div> {
+    scan_strip(
+        "Saved preview size",
+        opts.preview_mode,
+        [
+            (PreviewMode::Embedded, "Embedded"),
+            (PreviewMode::Small, "256 px"),
+            (PreviewMode::Medium, "640 px"),
+            (PreviewMode::Large, "1280 px"),
+        ],
+        |o, mode| o.preview_mode = mode,
+        |prefs, mode| prefs.set("scan_preview_mode", &mode.value().to_string()),
+        cx,
+    )
+    .aria_description(preview_hint(opts))
 }
 
 fn navigation(section: Section, cx: &Cx) -> Div {
@@ -520,31 +595,20 @@ impl Workspace {
     }
 
     fn scan_settings(&self, cx: &Cx) -> Div {
-        let levels = strip().children(DEPTHS.map(|(depth, name)| {
-            let selected = self.defaults.max_depth == depth;
-            choice(name, selected)
-                .h(px(33.))
-                .child(label(name, 12., if selected { TEXT } else { SOFT }))
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.defaults.max_depth = depth;
-                    s.prefs.set("scan_depth", &depth.unwrap_or(0).to_string());
-                    cx.notify();
-                }))
-        }));
         col()
-            .child(caption(
-                "Scan depth",
-                "Choose how far to look inside each folder.",
-            ))
-            .child(levels.mt(px(10.)).mb(px(13.)))
+            .child(bold("Scan depth", 13., TEXT))
+            .child(scan_depth(self.defaults, cx).mt(px(8.)).mb(px(9.)))
             .child(switch(
                 "Save previews and metadata",
-                "Cache thumbnails, tags and short text excerpts.",
+                preview_hint(self.defaults),
                 self.defaults.previews,
                 "scan_previews",
                 |s| &mut s.defaults.previews,
                 cx,
             ))
+            .when(self.defaults.previews, |panel| {
+                panel.child(preview_sizes(self.defaults, cx).mb(px(10.)))
+            })
             .child(line())
             .child(switch(
                 "Browse ZIP contents",
@@ -589,7 +653,7 @@ impl Workspace {
         if let Err(err) = self.prefs.db.execute(
             "DELETE FROM settings WHERE name IN (
                 'mode', 'sections', 'sidebar', 'sidebar_width', 'inspector', 'smooth_scroll', 'zoom', 'grid_info',
-                'compact', 'sort', 'desc', 'scan_depth', 'scan_previews', 'scan_archives', 'scan_hidden','list_columns','list_widths','scan_checksums','scan_mount'
+                'compact', 'sort', 'desc', 'scan_depth', 'scan_previews', 'scan_preview_mode', 'scan_archives', 'scan_hidden','list_columns','list_widths','scan_checksums','scan_mount'
             )", []) {
             self.flash(format!("Could not reset settings. {err}"), cx);
             return;
@@ -634,7 +698,7 @@ fn reset_panel() -> Div {
         ))
         .child(caption(
             "Restore defaults for new catalogs",
-            "Scan all levels, save previews and browse ZIP contents.",
+            "Scan all levels, save 640 px previews and browse ZIP contents.",
         ))
         .child(line())
         .child(label(
@@ -646,8 +710,75 @@ fn reset_panel() -> Div {
 
 #[cfg(all(test, feature = "visual-test", debug_assertions))]
 mod tests {
-    use super::{Cmd, Library, Mode, PathBuf, ScanOptions, Settings, Sort, Workspace, defaults};
+    use super::{
+        Cmd, Dialog, Library, Mode, PathBuf, PreviewMode, ScanOptions, Settings, Sort, Workspace,
+        defaults,
+    };
     use gpui::{Focusable, Modifiers, VisualTestContext, px, size};
+
+    fn press(cx: &mut VisualTestContext, id: &'static str) {
+        let bounds = cx.debug_bounds(id).expect(id);
+        assert!(
+            bounds.left() >= px(0.) && bounds.right() <= px(870.),
+            "{id}"
+        );
+        assert!(
+            bounds.top() >= px(0.) && bounds.bottom() <= px(560.),
+            "{id}"
+        );
+        cx.simulate_click(bounds.center(), Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn scan_preview_size_is_per_catalog_and_keyboard_accessible(cx: &mut gpui::TestAppContext) {
+        let (home, view, cx) = super::super::tests::workspace(cx);
+        cx.simulate_resize(size(px(870.), px(560.)));
+        let new = home.0.join("new");
+        std::fs::create_dir(&new).unwrap();
+        std::fs::write(new.join("file.txt"), "test").unwrap();
+        view.update_in(cx, |s, _, cx| {
+            s.defaults.preview_mode = PreviewMode::Large;
+            s.configure(vec![new], cx);
+        });
+        let draft = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |s, _| match s.dialog {
+                Some(Dialog::Configure(_, opts)) => opts.preview_mode,
+                _ => panic!("Expected a scan dialog"),
+            })
+        };
+        assert_eq!(draft(cx), PreviewMode::Large);
+        let panel = cx.debug_bounds("scan-dialog").unwrap();
+        assert!(
+            panel.top() >= px(0.) && panel.bottom() <= px(560.),
+            "{panel:?}"
+        );
+        press(cx, "settings-Embedded");
+        assert_eq!(draft(cx), PreviewMode::Embedded);
+        cx.simulate_keystrokes("tab enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        assert_eq!(draft(cx), PreviewMode::Small);
+        press(cx, "scan-Save previews and metadata");
+        assert!(cx.debug_bounds("settings-256 px").is_none());
+        press(cx, "scan-Save previews and metadata");
+        assert_eq!(draft(cx), PreviewMode::Small);
+        press(cx, "scan-Start Scan");
+        cx.run_until_parked();
+        view.update_in(cx, |s, w, cx| s.command(Cmd::Refresh, w, cx));
+        assert_eq!(draft(cx), PreviewMode::Small);
+        press(cx, "settings-Embedded");
+        press(cx, "scan-Refresh");
+        cx.run_until_parked();
+        view.read_with(cx, |s, _| {
+            assert_eq!(
+                s.source().unwrap().options.preview_mode,
+                PreviewMode::Embedded
+            );
+            assert_eq!(s.defaults.preview_mode, PreviewMode::Large);
+            assert_eq!(s.prefs.get("scan_preview_mode"), "");
+        });
+    }
 
     #[gpui::test]
     fn settings_work_at_minimum_size_and_preserve_user_data(cx: &mut gpui::TestAppContext) {
@@ -677,18 +808,6 @@ mod tests {
         let (view, cx) = cx.add_window_view(|w, cx| Workspace::new(lib, prefs, w, cx));
         cx.simulate_resize(size(px(870.), px(560.)));
         view.update_in(cx, |s, w, cx| s.command(Cmd::Settings, w, cx));
-        let press = |cx: &mut VisualTestContext, id: &'static str| {
-            let bounds = cx.debug_bounds(id).expect(id);
-            assert!(
-                bounds.left() >= px(0.) && bounds.right() <= px(870.),
-                "{id}"
-            );
-            assert!(
-                bounds.top() >= px(0.) && bounds.bottom() <= px(560.),
-                "{id}"
-            );
-            cx.simulate_click(bounds.center(), Modifiers::none());
-        };
         for id in [
             "settings-List",
             "settings-Show sidebar",
@@ -702,6 +821,8 @@ mod tests {
             "settings-Descending",
             "settings-Scanning",
             "settings-2 levels",
+            "settings-1280 px",
+            "settings-Embedded",
             "settings-Include hidden files",
             "settings-Browse ZIP contents",
             "settings-Save previews and metadata",
@@ -721,6 +842,7 @@ mod tests {
                 ScanOptions {
                     hidden: true,
                     previews: false,
+                    preview_mode: PreviewMode::Embedded,
                     archives: false,
                     max_depth: Some(2),
                     ..Default::default()
@@ -746,6 +868,7 @@ mod tests {
         assert_eq!(saved.get("mode"), "list");
         assert_eq!(saved.get("compact"), "true");
         assert_eq!(saved.get("sidebar"), "false");
+        assert_eq!(saved.get("scan_preview_mode"), "0");
         press(cx, "settings-Reset defaults");
         press(cx, "settings-Cancel");
         assert_eq!(saved.get("zoom"), "5");
@@ -764,6 +887,7 @@ mod tests {
             assert_eq!(app.defaults, ScanOptions::default());
         });
         let reopened = Settings::open(&home.0).unwrap();
+        assert_eq!(reopened.get("scan_preview_mode"), "");
         assert_eq!(defaults(&reopened), ScanOptions::default());
         assert_eq!(reopened.saved[0].name, "kind:image");
         assert_eq!(reopened.get("unrelated"), "untouched");

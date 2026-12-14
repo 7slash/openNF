@@ -9,9 +9,13 @@ use chrono::{DateTime, Local, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::{Catalog, Library, ScanOptions, checksums, encode, identity, source_name, sources};
-use crate::media::{Kind, clean_cached_exif, inspect, open_zip};
+use crate::media::{PreviewMode, clean_cached_exif, open_zip};
 
 mod previews;
+
+// Bump when adding readers. A refresh retries missing previews from older
+// catalogs once, without rendering successful thumbnails again.
+const PREVIEW_VERSION: i64 = 1;
 
 #[derive(Debug, PartialEq)]
 struct Snapshot {
@@ -22,11 +26,14 @@ struct Snapshot {
     identity: Option<String>,
     exclusions: String,
     relinked: bool,
+    preview_version: i64,
+    preview_mode: PreviewMode,
 }
 
 fn snapshot(db: &Connection, root: &Path) -> rusqlite::Result<Option<Snapshot>> {
     db.query_row(
-        "SELECT id, revision, item_count, previews, identity, exclusions, relinked FROM catalogs WHERE root=?",
+        "SELECT id, revision, item_count, previews, identity, exclusions, relinked, preview_version, preview_mode
+         FROM catalogs WHERE root=?",
         [encode(root)],
         |row| {
             Ok(Snapshot {
@@ -37,6 +44,8 @@ fn snapshot(db: &Connection, root: &Path) -> rusqlite::Result<Option<Snapshot>> 
                 identity: row.get(4)?,
                 exclusions: row.get(5)?,
                 relinked: row.get(6)?,
+                preview_version: row.get(7)?,
+                preview_mode: PreviewMode::from_value(row.get(8)?),
             })
         },
     )
@@ -165,10 +174,12 @@ pub(super) fn run(
         catalog: &mut catalog,
         cancel,
         progress,
-        cache: previous
-            .as_ref()
-            .filter(|s| s.previews && s.identity.is_some() && !s.relinked)
-            .map(|s| s.id),
+        cache: previous.as_ref().filter(|s| {
+            s.previews
+                && s.preview_mode == options.preview_mode
+                && s.identity.is_some()
+                && !s.relinked
+        }),
         original: &source,
         patterns,
         previous: previous.as_ref().map(|old| old.id),
@@ -209,18 +220,20 @@ pub(super) fn run(
     catalog.scanned = Utc::now().timestamp();
     catalog.id = tx.query_row(
         "INSERT INTO catalogs(root,scanned,item_count,bytes,skipped,hidden,previews,archives,max_depth,
-            checksums,auto_refresh,exclusions,identity,capacity,available)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            checksums,auto_refresh,exclusions,identity,capacity,available,preview_version,preview_mode)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(root) DO UPDATE SET
             revision=revision+1, relinked=0, scanned=excluded.scanned, item_count=excluded.item_count,
             bytes=excluded.bytes, skipped=excluded.skipped, hidden=excluded.hidden,
             previews=excluded.previews, archives=excluded.archives, max_depth=excluded.max_depth,
             checksums=excluded.checksums, auto_refresh=excluded.auto_refresh, exclusions=excluded.exclusions,
-            identity=excluded.identity, capacity=excluded.capacity, available=excluded.available
+            identity=excluded.identity, capacity=excluded.capacity, available=excluded.available,
+            preview_version=excluded.preview_version, preview_mode=excluded.preview_mode
          RETURNING id",
         params![encode(&catalog.root),catalog.scanned,catalog.count,catalog.bytes,catalog.skipped,
                 options.hidden,options.previews,options.archives,options.max_depth,options.checksums,
-                options.auto_refresh,catalog.exclusions,catalog.identity,catalog.capacity,catalog.available],
+                options.auto_refresh,catalog.exclusions,catalog.identity,catalog.capacity,catalog.available,
+                PREVIEW_VERSION,options.preview_mode.value()],
         |row| row.get(0),
     )?;
     catalog.identity_conflict = tx.query_row(
@@ -380,7 +393,7 @@ struct Scanner<'a> {
     catalog: &'a mut Catalog,
     cancel: &'a AtomicBool,
     progress: &'a dyn Fn(usize, &Path),
-    cache: Option<i64>,
+    cache: Option<&'a Snapshot>,
     previous: Option<i64>,
     original: &'a Metadata,
     patterns: Exclusions,
@@ -516,12 +529,8 @@ impl Scanner<'_> {
                     continue;
                 }
                 self.add(relative, &entry)?;
-                if options.max_depth.is_none_or(|max| depth < max) {
-                    if meta.is_dir() {
-                        stack.push((path, depth + 1));
-                    } else if options.archives && is_zip(&path) {
-                        self.archive(&path, relative, depth, entry.key.as_deref())?;
-                    }
+                if meta.is_dir() && options.max_depth.is_none_or(|max| depth < max) {
+                    stack.push((path, depth + 1));
                 }
             }
         }
@@ -529,7 +538,7 @@ impl Scanner<'_> {
     }
 
     fn cached_preview(&self, relative: &Path, entry: &mut Entry) -> Result<bool> {
-        let Some(id) = self.cache else {
+        let Some(cache) = self.cache else {
             return Ok(false);
         };
         if entry.modified == 0 || entry.key.is_none() {
@@ -543,7 +552,7 @@ impl Scanner<'_> {
              AND (? IS NULL OR checksum=?)",
         )?;
         let mut rows = statement.query(params![
-            id,
+            cache.id,
             entry.key,
             entry.size,
             entry.modified,
@@ -558,10 +567,11 @@ impl Scanner<'_> {
                 continue;
             }
             let thumbnail: Option<String> = row.get(1)?;
-            if thumbnail
-                .as_ref()
-                .is_none_or(|name| self.library.thumbnail(name).is_some_and(|p| p.is_file()))
-            {
+            let reusable = match thumbnail.as_deref() {
+                Some(name) => self.library.thumbnail(name).is_some_and(|p| p.is_file()),
+                None => cache.preview_version == PREVIEW_VERSION,
+            };
+            if reusable {
                 entry.thumbnail = thumbnail;
                 entry.details = clean_cached_exif(relative, row.get(2)?);
                 return Ok(true);
@@ -571,6 +581,21 @@ impl Scanner<'_> {
     }
 
     fn add(&mut self, relative: &Path, entry: &Entry) -> Result<()> {
+        self.stage(relative, entry)?;
+        // Both freshly rendered and cached archives arrive here. Index
+        // members only after the containing file passed any worker checks.
+        let options = self.catalog.options;
+        if options.archives && !entry.folder && is_zip(relative) {
+            let depth = relative.components().count();
+            if options.max_depth.is_none_or(|max| depth < max) {
+                let path = self.catalog.root.join(relative);
+                self.archive(&path, relative, depth, entry.key.as_deref())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stage(&mut self, relative: &Path, entry: &Entry) -> Result<()> {
         // ZIPs may contain directory records in addition to children with implied parents.
         let added = self.db.prepare_cached(
             "INSERT INTO staged(path,folder,archived,size,modified,nanos,created,thumbnail,details,
@@ -652,7 +677,7 @@ impl Scanner<'_> {
                 } else {
                     0
                 };
-                self.add(
+                self.stage(
                     &subpath,
                     &Entry {
                         folder,
@@ -691,11 +716,12 @@ pub(super) fn is_link(meta: &Metadata) -> bool {
 }
 
 fn is_zip(path: &Path) -> bool {
-    let ext = path.extension().unwrap_or_default().to_ascii_lowercase();
-    matches!(
-        ext.to_str(),
-        Some("zip" | "zipx" | "jar" | "war" | "cbz" | "apk" | "ipa")
-    )
+    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    ["zip", "zipx", "jar", "war", "cbz", "apk", "ipa"]
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
 }
 
 fn zip_time(time: zip::DateTime) -> Option<i64> {

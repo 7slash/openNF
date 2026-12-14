@@ -834,7 +834,12 @@ impl Workspace {
                         .focus(w, cx);
                     cx.stop_propagation();
                 }
-                "tab" if matches!(self.dialog, Some(Dialog::Settings(_))) => {
+                "tab"
+                    if matches!(
+                        self.dialog,
+                        Some(Dialog::Settings(_) | Dialog::Configure(..))
+                    ) =>
+                {
                     self.settings_tab(k.modifiers.shift, w, cx);
                     cx.stop_propagation();
                 }

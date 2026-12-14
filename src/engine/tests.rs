@@ -189,6 +189,147 @@ fn canceled_and_empty_refresh_leave_previous_snapshot_and_cache_untouched() -> R
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn text_previews_keep_unicode_excerpts_and_offline_pngs() -> Result<()> {
+    let f = Fixture::new()?;
+    let text = "Résumé — 東京";
+    for (name, encode) in [
+        ("le.txt", u16::to_le_bytes as fn(u16) -> [u8; 2]),
+        ("be.csv", u16::to_be_bytes),
+    ] {
+        let bytes = std::iter::once(0xfeff)
+            .chain(text.encode_utf16())
+            .flat_map(encode)
+            .collect::<Vec<_>>();
+        fs::write(f.root.join(name), bytes)?;
+    }
+    fs::write(f.root.join("main.rs"), text)?;
+    fs::write(f.root.join("binary.txt"), b"hello\0world")?;
+    let catalog = f.scan()?;
+    let before = f.library.items()?;
+    f.library
+        .refresh(&catalog, &AtomicBool::new(false), |_, _| {})?;
+    fs::remove_dir_all(&f.root)?;
+    let saved = Library::open(&f.home.join("data"))?.items()?;
+    assert_eq!(saved.len(), 4);
+    for item in saved {
+        assert_eq!(
+            item.thumbnail,
+            before
+                .iter()
+                .find(|old| old.id == item.id)
+                .unwrap()
+                .thumbnail
+        );
+        if item.path == Path::new("binary.txt") {
+            assert!(item.details.is_empty() && item.thumbnail.is_none());
+            continue;
+        }
+        assert_eq!(item.details, format!("Excerpt: {text}"));
+        let path = item.thumbnail.unwrap();
+        assert_eq!(path.extension().unwrap(), "png");
+        let image = image::open(path)?.into_luma8();
+        assert_eq!(image.dimensions(), (512, 640));
+        assert!(image.as_raw().iter().any(|&v| v < 128));
+    }
+    Ok(())
+}
+
+#[test]
+fn upgraded_readers_retry_missing_previews_once_and_keep_existing_images() -> Result<()> {
+    let f = Fixture::new()?;
+    image::RgbImage::new(12, 7).save(f.root.join("kept.png"))?;
+    image::RgbImage::new(8, 5).save(f.root.join("missing.png"))?;
+    fs::write(f.root.join("damaged.png"), b"invalid")?;
+    let catalog = f.scan()?;
+    let before = f.library.items()?;
+    let find = |name: &str| before.iter().find(|i| i.path == Path::new(name)).unwrap();
+    let kept = find("kept.png");
+    let missing = find("missing.png");
+    let damaged = find("damaged.png");
+    assert!(kept.thumbnail.is_some());
+
+    // Simulate a catalog from before this file had a reader.
+    let db = f.library.connect()?;
+    db.execute_batch(
+        "ALTER TABLE catalogs DROP COLUMN preview_version;
+         ALTER TABLE catalogs DROP COLUMN preview_mode;",
+    )?;
+    db.execute(
+        "UPDATE items SET thumbnail=NULL, details='' WHERE id=?",
+        [missing.id],
+    )?;
+    fs::remove_file(missing.thumbnail.as_ref().unwrap())?;
+    let library = Library::open(&f.library.dir)?;
+    assert_eq!(
+        library.catalogs()?[0].options.preview_mode,
+        PreviewMode::Medium
+    );
+    let cancel = AtomicBool::new(false);
+    let refreshed = library.refresh(&catalog, &cancel, |_, _| {})?;
+    let after = library.items()?;
+    let item = |id| after.iter().find(|i| i.id == id).unwrap();
+    assert_eq!(item(kept.id).thumbnail, kept.thumbnail);
+    assert_eq!(
+        image::image_dimensions(item(missing.id).thumbnail.as_ref().unwrap())?,
+        (8, 5)
+    );
+    assert!(item(damaged.id).thumbnail.is_none());
+
+    // A second refresh should reuse the failed result, including its metadata.
+    db.execute(
+        "UPDATE items SET details='cached miss' WHERE id=?",
+        [damaged.id],
+    )?;
+    let mut warm = library.refresh(&refreshed, &cancel, |_, _| {})?;
+    let current = library.items()?;
+    assert_eq!(
+        current.iter().find(|i| i.id == damaged.id).unwrap().details,
+        "cached miss"
+    );
+    warm.options.preview_mode = PreviewMode::Small;
+    library.refresh(&warm, &cancel, |_, _| {})?;
+    assert!(library.items()?.iter().all(|i| i.details != "cached miss"));
+    Ok(())
+}
+
+#[test]
+fn changing_preview_mode_rebuilds_unchanged_files_and_persists_across_reopens() -> Result<()> {
+    let f = Fixture::new()?;
+    image::RgbImage::new(1280, 640).save(f.root.join("frame.jpg"))?;
+    let mut catalog = f.scan()?;
+    let item = f.library.items()?.pop().unwrap();
+    let mut previous = item.thumbnail.unwrap();
+    assert_eq!(image::image_dimensions(&previous)?, (640, 320));
+    f.library.annotate(item.id, 4, true, "album", "keep")?;
+    let cancel = AtomicBool::new(false);
+    // Embedded and Medium share a fallback size but use different sources.
+    for (mode, edge) in [
+        (PreviewMode::Embedded, 640),
+        (PreviewMode::Small, 256),
+        (PreviewMode::Large, 1280),
+        (PreviewMode::Medium, 640),
+    ] {
+        catalog.options.preview_mode = mode;
+        f.library.refresh(&catalog, &cancel, |_, _| {})?;
+        let library = Library::open(&f.library.dir)?;
+        let saved = library.catalogs()?.remove(0);
+        assert_eq!(saved.options.preview_mode, mode);
+        let current = library.items()?.pop().unwrap();
+        assert_eq!(current.id, item.id);
+        assert_eq!(current.note, "keep");
+        assert_eq!(current.rating, 4);
+        let path = current.thumbnail.unwrap();
+        assert_eq!(image::image_dimensions(&path)?, (edge, edge / 2));
+        assert!(!previous.exists());
+        catalog = library.refresh(&saved, &cancel, |_, _| {})?;
+        assert_eq!(library.items()?[0].thumbnail.as_ref(), Some(&path));
+        previous = path;
+    }
+    Ok(())
+}
+
 #[test]
 fn duplicate_images_share_rendering_but_keep_independent_catalog_entries() -> Result<()> {
     let f = Fixture::new()?;
@@ -457,6 +598,34 @@ fn zip_members_are_virtual_and_safe() -> Result<()> {
             .count,
         1
     );
+    Ok(())
+}
+
+#[test]
+fn comic_previews_preserve_zip_members_on_scan_and_refresh() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut zip = ZipWriter::new(fs::File::create(f.root.join("book.CBZ"))?);
+    zip.start_file("pages/cover.jpg", SimpleFileOptions::default())?;
+    image::codecs::jpeg::JpegEncoder::new(&mut zip).encode_image(&image::RgbImage::new(8, 5))?;
+    zip.finish()?;
+    let check = || -> Result<PathBuf> {
+        let items = f.library.items()?;
+        assert_eq!(items.len(), 3);
+        assert!(
+            items
+                .iter()
+                .any(|i| i.archived && i.path == Path::new("book.CBZ/pages/cover.jpg"))
+        );
+        let book = items.iter().find(|i| !i.archived).unwrap();
+        let preview = book.thumbnail.as_ref().unwrap();
+        assert_eq!(image::image_dimensions(preview)?, (8, 5));
+        Ok(preview.clone())
+    };
+    let catalog = f.scan()?;
+    let preview = check()?;
+    f.library
+        .refresh(&catalog, &AtomicBool::new(false), |_, _| {})?;
+    assert_eq!(check()?, preview);
     Ok(())
 }
 

@@ -62,11 +62,11 @@ The [fixtures](../examples/scan_bench/fixtures.rs) are deterministic. The ordina
 
 The **backups** run measures only a fresh scan. It needs about 5 GB and models five daily copies, with a different project edited each day. It uses separate files for all 840 images, including the unchanged copies. There are 224 distinct images. This measures how much work the scanner saves when a drive contains repeated content.
 
-Each timer covers a full `Library::scan` or `Library::refresh` call through database commit and cleanup. Creating the fixtures, opening the empty library and checking results are outside the timer. Each repetition gets a new database and preview directory. The filesystem cache can be warm. The benchmark checks counts, skipped entries, extracted metadata and ZIP coverage. It decodes all saved previews, checks their dimensions and counts distinct pixel buffers.
+Each timer covers a full `Library::scan` or `Library::refresh` call through database commit and cleanup. Creating the fixtures, opening the empty library and checking results are outside the timer. Each repetition gets a new database and preview directory. The filesystem cache can be warm. The benchmark checks counts, skipped entries, extracted metadata and ZIP coverage. It decodes the image previews, checks their dimensions and counts distinct pixel buffers. On macOS it also verifies 480 text, code and SVG previews per set of 12 projects at the default size.
 
 Compare medians for the same operation on the same machine and storage. Run one build or benchmark at a time. Divide the old median by the new median to get the speedup.
 
-To compare with a revision that predates the benchmark, export it to a temporary directory and copy just the example. Keep its build output separate. Run the following in Bash from the checkout root.
+Use the benchmark that ships with each revision so its validation matches the supported formats. For the historical measurements below, the older scanner predates the benchmark. Run the following in Bash from the checkout root to use the corresponding example.
 
 ```bash
 (
@@ -74,8 +74,7 @@ To compare with a revision that predates the benchmark, export it to a temporary
     work=$(mktemp -d)
     trap 'rm -rf -- "$work"' EXIT
     git archive 3ce8484 | tar -x -C "$work"
-    mkdir -p "$work/examples"
-    cp -R examples/scan_bench "$work/examples/"
+    git archive 6f556da examples/scan_bench | tar -x -C "$work"
     cd "$work"
     export CARGO_TARGET_DIR="$work/target"
     cargo run --locked --release --example scan_bench -- 3
@@ -85,7 +84,7 @@ To compare with a revision that predates the benchmark, export it to a temporary
 
 ### Example measurements
 
-These are release medians on a 10-core Apple M1 Pro with 16 GB of memory and local storage. The original scanner at `3ce8484` ran three times and the updated scanner ran five times, both under `nice -n 10`. All runs passed validation with zero skipped entries.
+These historical release medians predate text, code and SVG previews. They used a 10-core Apple M1 Pro with 16 GB of memory and local storage. The original scanner at `3ce8484` ran three times and the updated scanner ran five times, both under `nice -n 10`. All runs passed validation with zero skipped entries.
 
 | Operation | Entries | Original | Updated | Speedup |
 | --- | ---: | ---: | ---: | ---: |
@@ -100,9 +99,13 @@ The backup scan ranged from 1.814 to 2.110 seconds with the updated scanner. Rep
 
 The scanner keeps SQLite and progress callbacks on the calling thread. Up to ten [scoped workers](https://doc.rust-lang.org/std/thread/fn.scope.html) inspect files with missing metadata or previews. The queue holds at most three jobs per worker, including completed results. All workers finish before the scan can publish or cancel its draft.
 
-On macOS, [ImageIO](https://developer.apple.com/documentation/imageio/cgimagesource) generates a scaled JPEG from the original after validating dimensions and orientation. The portable reader handles fallback. JPEG output can differ between encoders, including a one-pixel difference in rounding the shorter edge. The longest edge stays at most 640 pixels. Large input buffers and full-resolution decodes over 32 MiB each have a separate two-worker limit.
+The [catalog preview setting](guide.md#choose-saved-previews) controls the maximum edge throughout the pipeline, including PDFs, movies and embedded covers. On macOS, [ImageIO](https://developer.apple.com/documentation/imageio/cgimagesource) reads the primary image with orientation applied and uses the embedded thumbnail when requested. The portable reader also handles EXIF thumbnails. Large input buffers and full-resolution decodes over 32 MiB each have a separate two-worker limit. Native camera decodes share the latter limit.
 
-During a scan, the engine can reuse rendering for matching raster formats and SHA-256 digests of identical input bytes. It compares images up to 16 MiB, limited to JPEG and PNG off macOS, and keeps up to 4,096 results in memory. It can [hard-link](https://doc.rust-lang.org/std/fs/fn.hard_link.html) the saved previews within the new draft. The original files are never linked or changed. Only the optional checksum scan records verification baselines. For refreshes, a [partial index](https://sqlite.org/partialindex.html) on file identity lets the scanner locate unchanged previews even if a folder moved. Opening an older library creates this index once.
+macOS workers render a 1 KiB text prefix locally with Core Text and store the result as a grayscale PNG. Other previews use JPEG. Local SVG rendering accepts up to 4 MiB. For eligible files, [Quick Look](https://developer.apple.com/documentation/quicklookthumbnailing/creating-quick-look-thumbnails-to-preview-files-in-your-app) requests only a thumbnail representation with a four-second timeout. The scanner caches registered content types by extension. Unknown binary files and audio with no cover skip the provider request.
+
+During a scan, the engine can reuse rendering for matching formats and SHA-256 digests of identical renderer inputs. It compares supported raster images up to 16 MiB, plus SVG and text prefixes on macOS. Off macOS it compares only JPEG and PNG. It keeps up to 4,096 results in memory and can [hard-link](https://doc.rust-lang.org/std/fs/fn.hard_link.html) the saved previews within the new draft. The original files are never linked or changed. Only the optional checksum scan records verification baselines.
+
+For refreshes, a [partial index](https://sqlite.org/partialindex.html) on file identity lets the scanner locate unchanged previews even if a folder moved. Bump `PREVIEW_VERSION` in [the scanner](../src/engine/scan.rs) when adding readers. A refresh with an older version retries missing previews once and keeps valid images. A change of preview mode rebuilds all eligible previews. Both values are published with the new snapshot so a canceled refresh can safely be retried.
 
 ## Scrolling and performance
 

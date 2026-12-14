@@ -36,6 +36,7 @@ fn validate(lib: &Library, catalog: &Catalog, backups: bool) -> Result<()> {
     );
     let mut distinct = HashSet::new();
     let mut thumbnails = 0;
+    let mut document_previews = 0;
     let mut metadata = 0;
     let mut archived = 0;
     for item in items {
@@ -50,6 +51,18 @@ fn validate(lib: &Library, catalog: &Catalog, backups: bool) -> Result<()> {
             hash.write(thumb.as_bytes());
             distinct.insert(hash.finish());
             thumbnails += 1;
+        } else if cfg!(target_os = "macos")
+            && !item.archived
+            && matches!(item.kind, Kind::Document | Kind::Code | Kind::Design)
+            && item.path.extension().is_some_and(|ext| ext != "docx")
+        {
+            let thumb = image::open(
+                item.thumbnail
+                    .as_ref()
+                    .expect("missing text or SVG preview"),
+            )?;
+            ensure!(thumb.width().max(thumb.height()) == 640);
+            document_previews += 1;
         }
     }
     let unique = PROJECTS + if backups { DAYS - 1 } else { 0 };
@@ -58,7 +71,11 @@ fn validate(lib: &Library, catalog: &Catalog, backups: bool) -> Result<()> {
         "unexpected preview reuse"
     );
     ensure!(thumbnails == projects * (PHOTOS + 4));
-    ensure!(metadata == projects * (PHOTOS + 4 + NOTES / 3 + 2));
+    if cfg!(target_os = "macos") {
+        ensure!(document_previews == projects * (NOTES * 5 / 6));
+    }
+    // txt, md, csv and rs files have excerpts. SVG and binary data don't.
+    ensure!(metadata == projects * (PHOTOS + 4 + NOTES * 4 / 6 + 2));
     ensure!(archived == projects * (MEMBERS + 1));
     Ok(())
 }

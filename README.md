@@ -40,6 +40,8 @@ On macOS, follow the [packaging instructions](docs/development.md#local-macos-bu
 2. Once the scan finishes, select a file and mark it as a favorite in the inspector. If you scanned a removable drive, you can now eject it.
 3. Select **All Items** and search for `is:favorite`. Reconnect the drive to open the original. Choose **Refresh Catalog** to pick up changes made since the scan.
 
+Set the [saved preview size](docs/guide.md#choose-saved-previews) in **Settings → Scanning** or choose it per catalog. Use embedded previews when available, or generate previews up to 256, 640 or 1280 px. On macOS, refresh older catalogs once to pick up missing HEIC and other newly supported previews.
+
 ## Search across drives
 
 Combine names, tags and metadata in the search box. For example, `tag:Alpine is:offline` finds the tagged cover image in the sample library above.
