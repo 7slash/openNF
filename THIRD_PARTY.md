@@ -1,6 +1,6 @@
 # Third-party software
 
-These terms apply to their respective components. The [project license](README.md#license-and-credits) for openNF’s own files is undecided.
+openNF is licensed under the [Apache License 2.0](LICENSE). The third-party components below retain their own licenses and notices.
 
 ## Files in this repository
 

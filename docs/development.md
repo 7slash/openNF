@@ -41,7 +41,7 @@ With Python 3.8 or newer and an Xcode version that supports [Icon Composer](http
 ./scripts/package-macos.sh release
 ```
 
-The script compiles the layered icon, generates [third-party notices](../THIRD_PARTY.md#release-notices) and verifies the ad hoc signature. It replaces a previous local build at `dist/openNF.app` without installing or launching it. This bundle is for local use. Public distribution needs a separate review of [signing and notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution/) and the [licenses of bundled components](../THIRD_PARTY.md#binary-distribution).
+The script compiles the layered icon, includes the [Apache 2.0 license](../LICENSE), generates [third-party notices](../THIRD_PARTY.md#release-notices) and verifies the ad hoc signature. It replaces a previous local build at `dist/openNF.app` without installing or launching it. This bundle is for local use. Public distribution needs a separate review of [signing and notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution/) and the [licenses of bundled components](../THIRD_PARTY.md#binary-distribution).
 
 Even a stripped executable can contain absolute build paths, including the builder’s home directory. For public releases, use a clean build environment or [remap source paths](https://doc.rust-lang.org/rustc/remap-source-paths.html), then inspect the final binary for private paths.
 

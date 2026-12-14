@@ -2,6 +2,7 @@
 name = "opennf"
 version = "0.2.3"
 edition = "2024"
+license = "Apache-2.0"
 publish = false
 description = "An offline desktop catalog for files and volumes"
 
