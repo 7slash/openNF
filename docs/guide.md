@@ -45,6 +45,7 @@ Open **Settings** at the bottom of the sidebar or press **Cmd/Ctrl + comma**. Ch
 - **General** sets the view, sidebar, inspector and smooth scrolling. The app respects the system's reduced motion preference.
 - **Browsing** adjusts thumbnail size, grid details, row density and sort order.
 - **Scanning** sets depth, hidden files, previews, ZIP indexing, checksums and automatic refresh for new catalogs. Refresh opens with the options saved for that catalog.
+- **Storage** shows the current data folder and lets you [switch library locations](#library-location) on the next launch.
 
 Drag the sidebar’s right edge to resize it. openNF remembers the width when you hide the sidebar or restart the app. Collapse individual sections to keep frequently used groups visible. **Reset defaults** restores preferences and keeps catalogs, annotations, collections and saved searches.
 
@@ -113,13 +114,17 @@ Use Cmd on macOS and Ctrl on Windows and Linux. Click the results first to use s
 | Shortcut | Action |
 | --- | --- |
 | Cmd/Ctrl + O or F | Add catalogs or focus search |
+| / | Focus search from the results |
 | Cmd/Ctrl + comma | Settings |
 | Cmd/Ctrl + Shift + P or Shift + F | All Actions or Filters |
 | Cmd/Ctrl + D | Name or edit the current search |
 | Cmd/Ctrl + Alt + F | Choose search catalogs |
 | Cmd/Ctrl + 1 through 5 | Switch between the five views |
+| Cmd/Ctrl + plus or minus | Enlarge or shrink grid thumbnails |
+| Cmd/Ctrl + Shift + L | Show All Items |
 | Arrow keys, Enter | Select and open or browse |
 | Shift + arrow keys, Cmd/Ctrl + A | Extend the selection or select all results |
+| Cmd/Ctrl + Shift + A | Reduce a multiple selection to the current item |
 | Cmd/Ctrl + ↑ | Go to the enclosing folder |
 | Cmd/Ctrl + [ or ] | Back or forward |
 | Cmd + / on macOS, F1 elsewhere | Help |
@@ -163,6 +168,8 @@ The local data directory contains `catalog.sqlite3`, `preferences.sqlite3` and `
 | macOS | `~/Library/Application Support/openNF` |
 | Windows | `%LOCALAPPDATA%\openNF` |
 | Linux | `$XDG_DATA_HOME/openNF` or `~/.local/share/openNF` |
+
+You can catalog files on a mounted network share. Keep the active library on a local filesystem because [SQLite’s write-ahead log](https://www.sqlite.org/wal.html) does not support network filesystems.
 
 To change where openNF stores your library, go to **Settings → Storage → Choose Folder**. Select an empty, writable folder outside the current library and your catalog sources. Make sure it has room for the whole library. **Cancel Change** undoes the selection before you restart.
 
