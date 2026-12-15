@@ -68,13 +68,8 @@ impl Painter<'_> {
             });
     }
 
-    fn draw(&mut self, tile: &Tile, bounds: Bounds<Pixels>) {
-        if !self.w.content_mask().bounds.intersects(&bounds) {
-            return;
-        }
-        let item = &tile.index.items[tile.idx];
+    fn file_preview(&mut self, tile: &Tile, item: &Item, rect: Bounds<Pixels>) {
         let (key, _, color) = kind_style(item.kind);
-        let rect = Bounds::new(bounds.origin, size(bounds.size.width, tile.preview_height));
         let preview = rect.inset(px(2.));
         self.w.paint_quad(quad(
             rect,
@@ -91,7 +86,7 @@ impl Painter<'_> {
         if !loaded {
             let icon_size = (f32::from(rect.size.height) * 0.36).min(48.);
             let suffix = ext(item);
-            let show_ext = item.kind != Kind::Folder && icon_size > 31. && !suffix.is_empty();
+            let show_ext = icon_size > 31. && !suffix.is_empty();
             self.icon(
                 key,
                 rect.center()
@@ -114,6 +109,26 @@ impl Painter<'_> {
                     TextAlign::Center,
                 );
             }
+        }
+    }
+
+    fn draw(&mut self, tile: &Tile, bounds: Bounds<Pixels>) {
+        if !self.w.content_mask().bounds.intersects(&bounds) {
+            return;
+        }
+        let item = &tile.index.items[tile.idx];
+        let rect = Bounds::new(bounds.origin, size(bounds.size.width, tile.preview_height));
+        if item.kind == Kind::Folder {
+            folder::paint(
+                &tile.cache,
+                tile.index.folder_previews(item.id),
+                rect,
+                tile.selected,
+                self.w,
+                self.cx,
+            );
+        } else {
+            self.file_preview(tile, item, rect);
         }
         if item.favorite {
             let pos = point(rect.right() - px(28.), rect.top() + px(6.));

@@ -25,6 +25,7 @@ mod criteria;
 mod dialogs;
 mod edits;
 mod filters;
+mod folder;
 mod jobs;
 mod library;
 mod list;

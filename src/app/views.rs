@@ -14,21 +14,33 @@ fn label_color(color: u8) -> u32 {
     }
 }
 
-fn preview(cache: &Entity<cache::Previews>, item: &Item, icon_size: f32) -> Div {
-    let (key, _, color) = kind_style(item.kind);
-    let base = col()
-        .size_full()
-        .items_center()
-        .justify_center()
-        .overflow_hidden();
-    if let Some(path) = &item.thumbnail {
-        return base.child(cache::thumbnail(cache, path.clone(), key, icon_size, color));
+impl Workspace {
+    fn preview(&self, item: &Item, icon_size: f32) -> Div {
+        let (key, _, color) = kind_style(item.kind);
+        let base = col()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .overflow_hidden();
+        // List and column rows keep their compact, single-line glyph.
+        if item.kind == Kind::Folder && icon_size > LIST_ICON {
+            return base.child(folder::preview(&self.cache, &self.index, item.id, false));
+        }
+        if let Some(path) = &item.thumbnail {
+            return base.child(cache::thumbnail(
+                &self.cache,
+                path.clone(),
+                key,
+                icon_size,
+                color,
+            ));
+        }
+        let suffix = ext(item);
+        base.gap(px(7.)).child(glyph(key, icon_size, color)).when(
+            icon_size > 32. && item.kind != Kind::Folder && !suffix.is_empty(),
+            |e| e.child(bold(suffix.to_uppercase(), 10.5, color).max_w(relative(0.85))),
+        )
     }
-    let suffix = ext(item);
-    base.gap(px(7.)).child(glyph(key, icon_size, color)).when(
-        icon_size > 32. && item.kind != Kind::Folder && !suffix.is_empty(),
-        |e| e.child(bold(suffix.to_uppercase(), 10.5, color).max_w(relative(0.85))),
-    )
 }
 
 fn stars(rating: u8) -> Div {
@@ -229,10 +241,10 @@ impl Workspace {
                         .w(px(detail_width(self.compact)))
                         .h(px(if self.compact { 54. } else { 66. }))
                         .rounded(px(4.))
-                        .bg(rgb(0x121317))
+                        .when(item.kind != Kind::Folder, |e| e.bg(rgb(0x121317)))
                         .overflow_hidden()
                         .flex_none()
-                        .child(preview(&self.cache, item, 30.)),
+                        .child(self.preview(item, 30.)),
                 )
                 .child(
                     col()
@@ -270,7 +282,7 @@ impl Workspace {
                                 .overflow_hidden()
                                 .flex_none()
                                 .rounded(px(3.))
-                                .child(preview(&self.cache, item, 17.)),
+                                .child(self.preview(item, 17.)),
                         )
                         .child(
                             label(title.clone(), 12.5, TEXT)
@@ -349,7 +361,7 @@ impl Workspace {
                                 div()
                                     .size(px(COLUMN_ICON))
                                     .flex_none()
-                                    .child(preview(&s.cache, item, 16.)),
+                                    .child(s.preview(item, 16.)),
                             )
                             .child(
                                 label(name(item).into_owned(), 12.5, TEXT)
@@ -414,7 +426,7 @@ impl Workspace {
                                         div()
                                             .size(px(COLUMN_ICON))
                                             .flex_none()
-                                            .child(preview(&s.cache, i, 16.)),
+                                            .child(s.preview(i, 16.)),
                                     )
                                     .child(
                                         label(name(i).into_owned(), 12.5, TEXT)
@@ -442,12 +454,7 @@ impl Workspace {
                 .size_full()
                 .justify_center()
                 .items_center()
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(190.))
-                        .child(preview(&self.cache, item, 48.)),
-                )
+                .child(div().w_full().h(px(190.)).child(self.preview(item, 48.)))
                 .child(
                     bold(name(item).into_owned(), 13., TEXT)
                         .max_w_full()
@@ -517,13 +524,28 @@ impl Workspace {
                     .h(px(66.))
                     .w(px(THUMB_WIDTH))
                     .rounded(px(5.))
-                    .border_2()
-                    .border_color(rgb(if self.is_selected(pos) { ACCENT } else { LINE }))
                     .cursor_pointer()
                     .overflow_hidden()
-                    .bg(rgb(0x131418))
-                    .hover(|e| e.border_color(rgb(SOFT)))
-                    .child(preview(&self.cache, thumb, 25.))
+                    .map(|e| {
+                        if thumb.kind == Kind::Folder {
+                            e.p(px(2.)).hover(|e| e.bg(rgb(BAR))).child(folder::preview(
+                                &self.cache,
+                                &self.index,
+                                thumb.id,
+                                self.is_selected(pos),
+                            ))
+                        } else {
+                            e.border_2()
+                                .border_color(rgb(if self.is_selected(pos) {
+                                    ACCENT
+                                } else {
+                                    LINE
+                                }))
+                                .bg(rgb(0x131418))
+                                .hover(|e| e.border_color(rgb(SOFT)))
+                                .child(self.preview(thumb, 25.))
+                        }
+                    })
                     .map(|e| self.item_events(e, pos, cx)),
             );
         }
@@ -539,52 +561,53 @@ impl Workspace {
             .track_scroll(&self.filmstrip)
             .child(track);
         let item = self.current().unwrap();
-        let panel =
-            col()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .bg(rgb(0x121317))
-                .child(
-                    row()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .p(px(12.))
-                        .gap(px(8.))
-                        .child(
-                            icon_btn("previous", "prev", "Previous", false)
-                                .on_click(click(Cmd::Step(-1), cx)),
-                        )
-                        .child(div().flex_1().min_w_0().h_full().child(preview(
-                            &self.cache,
-                            item,
-                            76.,
-                        )))
-                        .child(
-                            icon_btn("next-item", "next", "Next", false)
-                                .on_click(click(Cmd::Step(1), cx)),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .justify_center()
-                        .gap(px(14.))
-                        .h(px(46.))
-                        .flex_none()
-                        .child(
-                            label(name(item).into_owned(), 13., TEXT)
-                                .max_w(relative(0.7))
-                                .text_ellipsis_middle(),
-                        )
-                        .child(label(
-                            format!("{} / {}", self.selected + 1, self.results.len()),
-                            12.,
-                            FAINT,
-                        )),
-                )
-                .child(strip);
+        let panel = col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .bg(rgb(0x121317))
+            .child(
+                row()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .p(px(12.))
+                    .gap(px(8.))
+                    .child(
+                        icon_btn("previous", "prev", "Previous", false)
+                            .on_click(click(Cmd::Step(-1), cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.preview(item, 76.)),
+                    )
+                    .child(
+                        icon_btn("next-item", "next", "Next", false)
+                            .on_click(click(Cmd::Step(1), cx)),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .justify_center()
+                    .gap(px(14.))
+                    .h(px(46.))
+                    .flex_none()
+                    .child(
+                        label(name(item).into_owned(), 13., TEXT)
+                            .max_w(relative(0.7))
+                            .text_ellipsis_middle(),
+                    )
+                    .child(label(
+                        format!("{} / {}", self.selected + 1, self.results.len()),
+                        12.,
+                        FAINT,
+                    )),
+            )
+            .child(strip);
         self.motion.gallery(panel, &self.filmstrip)
     }
 
@@ -704,12 +727,12 @@ impl Workspace {
             let item = &self.index.items[self.results[pos]];
             div()
                 .rounded(px(5.))
-                .bg(rgb(0x15161a))
+                .when(item.kind != Kind::Folder, |e| e.bg(rgb(0x15161a)))
                 .flex_1()
                 .h_full()
                 .min_w_0()
                 .overflow_hidden()
-                .child(preview(&self.cache, item, 27.))
+                .child(self.preview(item, 27.))
         };
         let mut thumbs = col().gap(px(4.)).w_full().flex_none();
         for pair in positions.chunks(2) {
@@ -856,11 +879,11 @@ impl Workspace {
                     .flex_none()
                     .w_full()
                     .h(px(160.))
-                    .bg(rgb(0x15161a))
+                    .when(item.kind != Kind::Folder, |e| e.bg(rgb(0x15161a)))
                     .rounded(px(6.))
                     .overflow_hidden()
                     .cursor_pointer()
-                    .child(preview(&self.cache, item, 48.))
+                    .child(self.preview(item, 48.))
                     .on_click(click(Cmd::Mode(Mode::Gallery), cx)),
             );
         }

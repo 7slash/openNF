@@ -123,6 +123,8 @@ pub struct CatalogData {
     recent_since: i64,
     // Rooted by catalog so two identically named folders can coexist across disks.
     children: HashMap<i64, HashMap<PathBuf, Vec<usize>>>,
+    // Folder item ID -> representative file rows in this snapshot.
+    folder_previews: HashMap<i64, Vec<usize>>,
 }
 
 impl std::ops::Deref for Index {
@@ -286,6 +288,25 @@ impl Index {
         for idx in folders {
             let folder = &items[idx];
             let children = &data.children[&folder.catalog_id][&folder.path];
+            // Pick once while indexing, never walk a large folder during paint.
+            // If it only has subfolders, sample one preview from each branch.
+            let mut previews: Vec<_> = children
+                .iter()
+                .copied()
+                .filter(|&i| items[i].thumbnail.is_some())
+                .take(3)
+                .collect();
+            if previews.is_empty() {
+                previews.extend(
+                    children
+                        .iter()
+                        .filter_map(|&i| data.folder_previews.get(&items[i].id)?.first().copied())
+                        .take(3),
+                );
+            }
+            if !previews.is_empty() {
+                data.folder_previews.insert(folder.id, previews);
+            }
             items[idx].size = children.iter().fold(0u64, |total, &child| {
                 total.saturating_add(items[child].size)
             });
@@ -348,6 +369,13 @@ impl Index {
             .get(&id)
             .and_then(|map| map.get(path))
             .map_or(&[], Vec::as_slice)
+    }
+    pub fn folder_previews(&self, id: i64) -> impl Iterator<Item = &Path> {
+        self.folder_previews
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter_map(|&i| self.items[i].thumbnail.as_deref())
     }
     pub fn container(&self, item: &Item) -> bool {
         item.kind == Kind::Folder
@@ -777,6 +805,36 @@ mod tests {
         loc.scope = Scope::All;
         loc.search = "is:verified is:hashed hash:ABAB".into();
         assert_eq!(index.results(&loc, Sort::Name, false), [0, 1]);
+    }
+
+    #[test]
+    fn folders_sample_saved_previews_within_their_catalog() {
+        let folder = |id, catalog_id, path: &str| Item {
+            catalog_id,
+            path: path.into(),
+            kind: Kind::Folder,
+            ..example(id)
+        };
+        let mut items = vec![
+            folder(1, 1, "trip"),
+            folder(2, 1, "trip/day"),
+            folder(3, 2, "trip/day"),
+            Item {
+                path: "trip/day/no-preview".into(),
+                ..example(4)
+            },
+        ];
+        items.extend((5..=8).map(|id| Item {
+            path: format!("trip/day/{id}.jpg").into(),
+            thumbnail: Some(format!("{id}.jpg").into()),
+            ..example(id)
+        }));
+        let index = Index::from_items(vec![], items);
+        let previews = |id| index.folder_previews(id).collect::<Vec<_>>();
+        assert_eq!(previews(2), ["5.jpg", "6.jpg", "7.jpg"].map(Path::new));
+        assert_eq!(previews(1), [Path::new("5.jpg")]);
+        assert!(previews(3).is_empty());
+        assert!(previews(4).is_empty());
     }
 
     #[test]

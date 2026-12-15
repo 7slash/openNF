@@ -140,7 +140,7 @@ impl Previews {
         entity
     }
 
-    fn get(
+    pub(super) fn get(
         &mut self,
         path: &Path,
         bounds: Bounds<Pixels>,
