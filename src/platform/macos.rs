@@ -67,6 +67,15 @@ unsafe extern "C" {
         context: *mut c_void,
         receive: ReceiveImage,
     ) -> usize;
+    fn opennf_decode_jpeg(
+        bytes: *const u8,
+        len: usize,
+        width: u32,
+        height: u32,
+        pixels: *mut u8,
+        out_width: u32,
+        out_height: u32,
+    ) -> bool;
     fn opennf_jpeg_thumbnail(
         bytes: *const u8,
         len: usize,
@@ -172,6 +181,28 @@ pub(crate) fn jpeg_thumbnail(
         )
     };
     (!data.is_empty()).then_some(data)
+}
+
+pub(crate) fn decode_jpeg(
+    bytes: &[u8],
+    (width, height): (u32, u32),
+    (w, h): (u32, u32),
+) -> Option<image::RgbaImage> {
+    let mut pixels = image::RgbaImage::new(w, h);
+    // SAFETY: Both buffers outlive this synchronous call. The bitmap context
+    // writes exactly w * h four-byte pixels into the exclusive output slice.
+    let ok = unsafe {
+        opennf_decode_jpeg(
+            bytes.as_ptr(),
+            bytes.len(),
+            width,
+            height,
+            pixels.as_mut_ptr(),
+            w,
+            h,
+        )
+    };
+    ok.then_some(pixels)
 }
 
 pub(crate) fn encode_rgb(image: &image::RgbImage) -> Option<Vec<u8>> {

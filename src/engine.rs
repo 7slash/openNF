@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior, params};
 
-use crate::media::{Kind, PreviewMode, clean_cached_exif};
+use crate::media::{Kind, Miniature, PreviewMode, clean_cached_exif};
 
 mod checksums;
 mod identity;
@@ -121,6 +121,8 @@ pub struct Item {
     pub modified: i64,
     pub created: i64,
     pub thumbnail: Option<PathBuf>,
+    /// Image pixels for the first paint, independent of the decoded thumbnail cache.
+    pub miniature: Option<Miniature>,
     pub details: String,
     pub rating: u8,
     pub favorite: bool,
@@ -191,6 +193,7 @@ impl Library {
                 "items",
                 &[
                     ("file_key", "TEXT"),
+                    ("miniature", "BLOB"),
                     ("checksum", "TEXT"),
                     ("finder_tags", "TEXT NOT NULL DEFAULT ''"),
                     ("finder_color", "INTEGER NOT NULL DEFAULT 0"),
@@ -232,13 +235,66 @@ impl Library {
     pub(crate) fn snapshot(&self) -> Result<(Vec<Catalog>, Vec<Item>, Vec<Collection>)> {
         let mut db = self.connect()?;
         let tx = db.transaction()?;
-        let pair = (
+        let (sources, mut items, collections) = (
             Self::read_catalogs(&tx)?,
             self.read_items(&tx)?,
             Self::read_collections(&tx)?,
         );
         tx.commit()?;
-        Ok(pair)
+        // Older catalogs already have local previews, even for offline disks.
+        // Finish this one-time upgrade on the snapshot worker, outside the read
+        // transaction. Never hold the writer lock during image I/O.
+        self.fill_miniatures(&mut db, &mut items);
+        Ok((sources, items, collections))
+    }
+
+    fn fill_miniatures(&self, db: &mut Connection, items: &mut [Item]) {
+        let mut missing = items
+            .iter_mut()
+            .filter(|item| item.thumbnail.is_some() && item.miniature.is_none());
+        let workers = std::thread::available_parallelism()
+            .map_or(2, usize::from)
+            .min(4);
+        loop {
+            let mut batch: Vec<_> = missing.by_ref().take(512).collect();
+            if batch.is_empty() {
+                break;
+            }
+            std::thread::scope(|scope| {
+                let chunk = batch.len().div_ceil(workers);
+                for group in batch.chunks_mut(chunk) {
+                    scope.spawn(move || {
+                        for item in group {
+                            item.miniature = item
+                                .thumbnail
+                                .as_deref()
+                                .filter(|path| path.is_file())
+                                .and_then(Miniature::create);
+                        }
+                    });
+                }
+            });
+            // Persistence is best effort. A later load can resume after
+            // interruption and the current snapshot already has its pixels.
+            let _ = self.save_miniatures(db, batch);
+        }
+    }
+
+    fn save_miniatures(&self, db: &mut Connection, batch: Vec<&mut Item>) -> rusqlite::Result<()> {
+        let root = self.dir.join("thumbnails");
+        let tx = db.transaction()?;
+        // A refresh may have replaced the preview under the same item ID.
+        let mut update = tx.prepare("UPDATE items SET miniature=? WHERE id=? AND thumbnail=?")?;
+        for item in batch {
+            if let (Some(mini), Some(path)) = (&item.miniature, &item.thumbnail)
+                && let Ok(name) = path.strip_prefix(&root)
+            {
+                let name = name.to_string_lossy().replace('\\', "/");
+                update.execute(params![mini.bytes(), item.id, name])?;
+            }
+        }
+        drop(update);
+        tx.commit()
     }
 
     fn read_catalogs(db: &Connection) -> Result<Vec<Catalog>> {
@@ -287,7 +343,7 @@ impl Library {
     fn read_items(&self, db: &Connection) -> Result<Vec<Item>> {
         let mut statement = db.prepare(
             "SELECT id,catalog_id,path,folder,size,modified,created,thumbnail,details,
-                    rating,favorite,tags,note,archived,checksum,finder_tags,finder_color FROM items",
+                    rating,favorite,tags,note,archived,checksum,finder_tags,finder_color,miniature FROM items",
         )?;
         let rows = statement.query_map([], |row| {
             let path = decode(row.get(2)?);
@@ -317,6 +373,11 @@ impl Library {
                 checksum: row.get(14)?,
                 finder_tags: row.get(15)?,
                 finder_color: row.get(16)?,
+                miniature: row
+                    .get_ref(17)?
+                    .as_blob()
+                    .ok()
+                    .and_then(Miniature::from_bytes),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

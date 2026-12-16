@@ -33,9 +33,9 @@ fn visible_requests_replace_speculation_and_promote_an_existing_job() {
     }
     cache.enqueue(key(3), Demand::Visible(50));
     cache.enqueue(key(3), Demand::Ahead);
-    cache.enqueue(key(20), Demand::Visible(1));
+    cache.enqueue(key(QUEUE_LIMIT + 1), Demand::Visible(1));
     assert_eq!(cache.pending.len(), QUEUE_LIMIT);
-    assert!(cache.pending[0] == (Demand::Visible(1), key(20)));
+    assert!(cache.pending[0] == (Demand::Visible(1), key(QUEUE_LIMIT + 1)));
     assert!(cache.pending[1] == (Demand::Visible(50), key(3)));
     assert!(cache.pending[2..].iter().all(|(_, k)| *k != key(3)));
     assert!(
@@ -66,20 +66,22 @@ fn image_entry(size: u32) -> Entry {
 
 #[test]
 fn jumps_throttle_even_cached_images_without_starving_visible_rows() {
-    let mut entries = (0..24).map(|_| image_entry(48)).collect::<Vec<_>>();
+    let mut entries = (0..4 * UPLOAD_LIMIT)
+        .map(|_| image_entry(48))
+        .collect::<Vec<_>>();
     for frame in 1..=4 {
         let mut uploads = Uploads::default();
         let painted = entries
             .iter_mut()
             .filter_map(|e| uploads.admit(e, frame))
             .count();
-        assert_eq!(painted, 6 * frame as usize);
+        assert_eq!(painted, UPLOAD_LIMIT * frame as usize);
         assert_eq!(uploads.deferred, frame != 4);
     }
     let mut jump = Uploads::default();
     assert_eq!(
         entries.iter_mut().filter_map(|e| jump.admit(e, 10)).count(),
-        6
+        UPLOAD_LIMIT
     );
     assert!(jump.deferred);
     let mut large = Uploads::default();
@@ -190,7 +192,7 @@ fn decoding_ahead_reserves_a_worker_and_does_not_trigger_a_redraw(cx: &mut gpui:
     let cache = cx.update(Previews::new);
     cache.update(cx, |cache, cx| {
         cache.begin_frame();
-        for i in 0..3 {
+        for i in 0..WORKERS {
             let path = fixture.0.join(format!("{i}.jpg"));
             RgbImage::new(8, 8).save(&path).unwrap();
             cache.enqueue(
@@ -202,14 +204,14 @@ fn decoding_ahead_reserves_a_worker_and_does_not_trigger_a_redraw(cx: &mut gpui:
             );
         }
         cache.pump(cx.entity_id(), cx);
-        assert_eq!(cache.running.len(), 1);
-        assert_eq!(cache.pending.len(), 2);
+        assert_eq!(cache.running.len(), WORKERS - 1);
+        assert_eq!(cache.pending.len(), 1);
     });
     cx.run_until_parked();
     cache.read_with(cx, |cache, _| {
         assert!(!cache.notified);
         assert!(cache.pending.is_empty() && cache.running.is_empty());
-        assert_eq!(cache.ready[0].len(), 3);
+        assert_eq!(cache.ready[0].len(), WORKERS);
         assert!(
             cache.ready[0]
                 .values()
@@ -331,7 +333,14 @@ fn a_wide_row_uses_only_spare_uploads_and_never_requests_a_frame(cx: &mut gpui::
             });
             gpui::div()
                 .size(px(16.))
-                .child(thumbnail(&self.0, "0.jpg".into(), "image", 12., 0xffffff))
+                .child(thumbnail(
+                    &self.0,
+                    "0.jpg".into(),
+                    None,
+                    "image",
+                    12.,
+                    0xffffff,
+                ))
                 .child(grid_uploads(self.0.clone()))
         }
     }
@@ -380,7 +389,7 @@ fn all_visible_images_reach_the_atlas_and_redraws_stop(cx: &mut gpui::TestAppCon
                 let path = self.1.join(format!("{i}.jpg"));
                 gpui::div()
                     .size(px(20.))
-                    .child(thumbnail(&self.0, path, "image", 16., 0xffffff))
+                    .child(thumbnail(&self.0, path, None, "image", 16., 0xffffff))
             }))
         }
     }
@@ -418,10 +427,10 @@ fn five_column_grid_prepares_uploads_over_the_byte_budget(cx: &mut gpui::TestApp
     let paths: [PathBuf; 5] = std::array::from_fn(|i| format!("{i}.jpg").into());
     cx.add_empty_window().update(|w, cx| {
         cache.update(cx, |cache, cx| {
-            let edge = px(320.) / w.scale_factor();
+            let edge = px(416.) / w.scale_factor();
             let level = level_for(w.pixel_snap(edge), w.scale_factor());
             for path in &paths {
-                let frame = Frame::new(image::RgbaImage::new(320, 213));
+                let frame = Frame::new(image::RgbaImage::new(416, 277));
                 let image = Arc::new(RenderImage::new([frame]));
                 cache.remember(
                     Key {
@@ -444,5 +453,76 @@ fn five_column_grid_prepares_uploads_over_the_byte_budget(cx: &mut gpui::TestApp
             assert_eq!(cache.next_row.len(), 5);
             assert_eq!(cache.uploads.count, 0);
         });
+    });
+}
+
+#[cfg(feature = "visual-test")]
+#[gpui::test]
+fn cold_and_upload_deferred_tiles_paint_their_own_pixels(cx: &mut gpui::TestAppContext) {
+    use gpui::ParentElement;
+    use opennf::engine::{Library, ScanOptions};
+
+    struct Strip(Entity<Previews>, Miniature);
+    impl gpui::Render for Strip {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.0.update(cx, |cache, _| cache.begin_frame());
+            gpui::div().flex().children((0..=UPLOAD_LIMIT).map(|i| {
+                gpui::div().size(px(20.)).child(thumbnail(
+                    &self.0,
+                    key(i).path.to_path_buf(),
+                    Some(self.1.clone()),
+                    "image",
+                    16.,
+                    0xffffff,
+                ))
+            }))
+        }
+    }
+
+    let fixture = Fixture::new();
+    let source = fixture.0.join("source");
+    std::fs::create_dir(&source).unwrap();
+    RgbImage::from_pixel(90, 60, Rgb([255, 0, 0]))
+        .save(source.join("red.png"))
+        .unwrap();
+    let lib = Library::open(&fixture.0.join("db")).unwrap();
+    lib.scan(&source, ScanOptions::default(), &false.into(), |_, _| {})
+        .unwrap();
+    let mini = lib.items().unwrap().pop().unwrap().miniature.unwrap();
+    let cache = cx.update(Previews::new);
+    let (_, cx) = cx.add_window_view(|_, _| Strip(cache.clone(), mini));
+    cx.update(|w, cx| {
+        // Force a cold jump and inspect the scene before workers can run.
+        cache.update(cx, |c, _| *c = Previews::default());
+        w.refresh();
+        w.draw(cx).clear(cx);
+        let c = cache.read(cx);
+        assert_eq!(c.miniatures.len(), UPLOAD_LIMIT + 1);
+        for (_, image) in c.miniatures.values() {
+            assert!(w.has_image_atlas_entry(image));
+            assert!(image.as_bytes(0).unwrap()[2] > 240);
+        }
+        let last = key(UPLOAD_LIMIT).path;
+        let blurred = c.miniatures[&last].1.clone();
+        cache.update(cx, |c, _| {
+            for i in 0..=UPLOAD_LIMIT {
+                c.ready[0].insert(key(i).path, image_entry(16));
+            }
+        });
+        w.refresh();
+        w.draw(cx).clear(cx);
+        let c = cache.read(cx);
+        assert!(c.uploads.deferred);
+        assert_eq!(c.miniatures[&last].0, c.frame);
+        assert_eq!(c.miniatures[&last].1.id, blurred.id);
+        assert_eq!(c.ready[0][&last].painted, 0);
+        w.simulate_next_frame(cx);
+        w.draw(cx).clear(cx);
+        let c = cache.read(cx);
+        assert_eq!(c.ready[0][&last].painted, c.frame);
+        assert!(w.has_image_atlas_entry(c.ready[0][&last].image.as_ref().unwrap()));
+        w.refresh();
+        w.draw(cx).clear(cx);
+        assert!(cache.read(cx).miniatures.is_empty());
     });
 }

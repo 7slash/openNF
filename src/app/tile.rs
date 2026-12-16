@@ -79,10 +79,15 @@ impl Painter<'_> {
             rgb(if tile.selected { 0x83a9ff } else { 0x292b32 }),
             BorderStyle::Solid,
         ));
-        let loaded = item
-            .thumbnail
-            .as_ref()
-            .is_some_and(|p| cache::paint(&tile.cache, p, preview, self.w, self.cx));
+        let loaded = item.thumbnail.as_ref().is_some_and(|p| {
+            cache::paint(
+                &tile.cache,
+                (p, item.miniature.as_ref()),
+                preview,
+                self.w,
+                self.cx,
+            )
+        });
         if !loaded {
             let icon_size = (f32::from(rect.size.height) * 0.36).min(48.);
             let suffix = ext(item);

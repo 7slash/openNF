@@ -17,6 +17,7 @@ struct Job {
 #[derive(Clone)]
 struct Preview {
     thumbnail: Option<String>,
+    miniature: Option<Miniature>,
     details: String,
 }
 
@@ -77,9 +78,13 @@ impl Job {
         let file = format!("{}.{suffix}", self.index);
         let path = draft.dir.join(&file);
         let target = Target { path: &path, mode };
-        let preview = |details| Preview {
-            thumbnail: path.is_file().then(|| file.clone()),
-            details,
+        let preview = |details| {
+            let thumbnail = path.is_file().then(|| file.clone());
+            Preview {
+                miniature: thumbnail.as_ref().and_then(|_| Miniature::create(&path)),
+                thumbnail,
+                details,
+            }
         };
         let result = if let Some(input) = input {
             let result = copies.render(&input, || preview(input.inspect(target)));
@@ -99,6 +104,7 @@ impl Job {
             preview(inspect_to(&self.path, target))
         };
         self.entry.details = result.details;
+        self.entry.miniature = result.miniature;
         if let Some(name) = result.thumbnail {
             // The UI caches and tracks paints by thumbnail path. Give each
             // copy its own path while sharing the same encoded data.

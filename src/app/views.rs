@@ -30,6 +30,7 @@ impl Workspace {
             return base.child(cache::thumbnail(
                 &self.cache,
                 path.clone(),
+                item.miniature.clone(),
                 key,
                 icon_size,
                 color,

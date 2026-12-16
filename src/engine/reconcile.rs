@@ -105,9 +105,9 @@ pub(super) fn apply(db: &Connection, catalog: i64, relinked: bool) -> Result<()>
          UPDATE items SET path=(SELECT path FROM moves WHERE id=items.id)
          WHERE id IN (SELECT id FROM moves);
          INSERT INTO items(id,catalog_id,path,folder,archived,size,modified,nanos,created,
-              thumbnail,details,file_key,checksum,finder_tags,finder_color,rating,favorite,tags,note)
+              thumbnail,miniature,details,file_key,checksum,finder_tags,finder_color,rating,favorite,tags,note)
          SELECT r.id,r.catalog_id,s.path,s.folder,s.archived,s.size,s.modified,s.nanos,s.created,
-              s.thumbnail,s.details,s.file_key,s.checksum,s.finder_tags,s.finder_color,
+              s.thumbnail,s.miniature,s.details,s.file_key,s.checksum,s.finder_tags,s.finder_color,
               r.rating,r.favorite,r.tags,r.note
          FROM moves m CROSS JOIN retained r ON r.id=m.id JOIN staged s ON s.path=m.path
          WHERE NOT EXISTS(SELECT 1 FROM items WHERE catalog_id=r.catalog_id AND path=s.path);

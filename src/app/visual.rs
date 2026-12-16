@@ -153,8 +153,10 @@ fn measure_scroll(
 ) -> anyhow::Result<()> {
     use std::time::Instant;
     let mut timings = Vec::with_capacity(frames);
-    let (mode, count, scroll) =
-        handle.update(cx, |s, _, _| (s.mode, s.results.len(), s.viewport()))?;
+    let (mode, count, scroll, cache) = handle.update(cx, |s, _, _| {
+        (s.mode, s.results.len(), s.viewport(), s.cache.clone())
+    })?;
+    let (misses, blurred, decodes) = cache.read_with(cx, |c, _| c.stats());
     cx.update_window(handle.into(), |_, w, _| {
         let viewport = w.viewport_size();
         println!(
@@ -164,6 +166,7 @@ fn measure_scroll(
             w.scale_factor()
         );
     })?;
+    let mut work = Duration::ZERO;
     let mut moved = 0;
     let mut previous = scroll.offset();
     for i in 0..frames {
@@ -188,12 +191,23 @@ fn measure_scroll(
         let now = scroll.offset();
         moved += usize::from(now != previous);
         previous = now;
+        let begin = Instant::now();
         cx.run_until_parked();
+        work += begin.elapsed();
     }
+    println!("Background task drain: {work:.2?}");
     anyhow::ensure!(
         moved == frames,
         "Only {moved} of {frames} frames scrolled. Use more files or a smaller delta."
     );
+    let (after, previews, started) = cache.read_with(cx, |c, _| c.stats());
+    println!(
+        "{} placeholder paints, {} blurred previews, {} decodes",
+        after - misses,
+        previews - blurred,
+        started - decodes
+    );
+    anyhow::ensure!(after == misses, "Missing image content during scrolling");
     timings.sort_by(f64::total_cmp);
     let p = |percent: usize| timings[(frames * percent).div_ceil(100) - 1];
     let over = |hz: f64| timings.iter().filter(|&&ms| ms > 1000. / hz).count();
@@ -233,7 +247,7 @@ fn measure_coast(
     let mut previous_rate = None;
     let mut speedup = 0.0f64;
     let mut slowdown = 0.0f64;
-    let (misses, decodes) = cache.read_with(cx, |c, _| c.stats());
+    let (misses, blurred, decodes) = cache.read_with(cx, |c, _| c.stats());
     let mut time = 0.;
     let mut first = true;
     while time <= 1.15 {
@@ -302,7 +316,7 @@ fn measure_coast(
         worst = worst.max(begin.elapsed());
         cx.run_until_parked();
     }
-    let (after, started) = cache.read_with(cx, |c, _| c.stats());
+    let (after, previews, started) = cache.read_with(cx, |c, _| c.stats());
     let travel = f32::from(start - axis(scroll.offset())) * direction;
     let label = if hz == 0 {
         "variable".into()
@@ -310,8 +324,9 @@ fn measure_coast(
         format!("{hz} Hz")
     };
     println!(
-        "{mode:?} coast {label} {pass}: {stalled}/{measured} stationary ticks, {reverse} reversals, {travel:.2} px, max speed increase {speedup:.1} px/s, max drop {slowdown:.1} px/s, {} placeholder paints, {} decodes, slowest draw {worst:.2?}",
+        "{mode:?} coast {label} {pass}: {stalled}/{measured} stationary ticks, {reverse} reversals, {travel:.2} px, max speed increase {speedup:.1} px/s, max drop {slowdown:.1} px/s, {} placeholder paints, {} blurred previews, {} decodes, slowest draw {worst:.2?}",
         after - misses,
+        previews - blurred,
         started - decodes
     );
     anyhow::ensure!(

@@ -68,6 +68,11 @@ for mode in 1 2 3 4 5; do
 done
 wait "$worker"
 worker=""
+# Force jumps faster than Grid can upload full textures. Every fixture
+# has a saved preview, so even the first paint must have image content.
+for mode in 1 2 3 4 5; do
+    OPENNF_KEYS="cmd-$mode" OPENNF_SCROLL_FRAMES=32 OPENNF_SCROLL_PX=360 "$work/visual"
+done
 # Separately measure motion between input events, starting each viewport at
 # the top. These tests advance GPUI's clock, independent of the host monitor.
 unset OPENNF_SCROLL_FRAMES OPENNF_SCROLL_PX

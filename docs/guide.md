@@ -93,6 +93,8 @@ In **Settings → Scanning**, turn on **Save previews and metadata** to choose a
 
 Changing the choice rebuilds previews on the next successful refresh. Adjusting the grid thumbnail size only changes the display. After upgrading an older catalog, refresh once with previews enabled to fill in missing previews, including HEIC photos. Existing saved images are reused when the choice stays the same.
 
+During fast scrolling, a blurry version of each saved preview can appear briefly while the sharper image loads. The first time you open an older library, openNF builds these small images from saved previews. Large libraries may take longer to open that first time. You can leave the original drive disconnected. Files without saved previews still show their file type icons.
+
 ## Preview and use originals
 
 On macOS press **Space** for [Quick Look](https://developer.apple.com/documentation/quicklookui/qlpreviewpanel). A connected PDF can be paged through in Quick Look. If the source is offline, openNF can show the cached preview instead. **Gallery** works from catalog previews and is the Space shortcut on platforms without native previews.

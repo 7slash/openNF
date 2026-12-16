@@ -410,6 +410,32 @@ static CGImageRef copyJPEGPreview(CGImageSourceRef source, unsigned width, unsig
     return image;
 }
 
+// Saved JPEGs are already oriented. Downsample during decode, drawing straight
+// into the BGRA buffer used by GPUI instead of resampling a full RGB decode.
+bool opennf_decode_jpeg(const void *bytes, size_t length, unsigned width, unsigned height,
+                        void *pixels, unsigned w, unsigned h) {
+    @autoreleasepool {
+        CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, bytes, length, kCFAllocatorNull);
+        if (!data) return false;
+        CGImageSourceRef source = CGImageSourceCreateWithData(data, NULL);
+        CFRelease(data);
+        if (!source) return false;
+        CGImageRef image = copyJPEGPreview(source, width, height, 1, MAX(w,h), false);
+        CFRelease(source);
+        if (!image) return false;
+        CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef ctx = CGBitmapContextCreate(pixels, w, h, 8, w * 4, rgb,
+            kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst);
+        CGColorSpaceRelease(rgb);
+        if (ctx) {
+            CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), image);
+            CGContextRelease(ctx);
+        }
+        CGImageRelease(image);
+        return ctx != NULL;
+    }
+}
+
 void opennf_jpeg_thumbnail(const void *bytes, size_t length, unsigned width, unsigned height,
                            unsigned orientation, unsigned edge, bool embedded, void *context, ReceiveImage receive) {
     @autoreleasepool {

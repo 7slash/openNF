@@ -370,12 +370,18 @@ impl Index {
             .and_then(|map| map.get(path))
             .map_or(&[], Vec::as_slice)
     }
-    pub fn folder_previews(&self, id: i64) -> impl Iterator<Item = &Path> {
+    pub fn folder_previews(
+        &self,
+        id: i64,
+    ) -> impl Iterator<Item = (&Path, Option<&crate::media::Miniature>)> {
         self.folder_previews
             .get(&id)
             .into_iter()
             .flatten()
-            .filter_map(|&i| self.items[i].thumbnail.as_deref())
+            .filter_map(|&i| {
+                let item = &self.items[i];
+                Some((item.thumbnail.as_deref()?, item.miniature.as_ref()))
+            })
     }
     pub fn container(&self, item: &Item) -> bool {
         item.kind == Kind::Folder
@@ -710,6 +716,7 @@ mod tests {
             modified: Local::now().timestamp(),
             created: 0,
             thumbnail: None,
+            miniature: None,
             details: "MÉTRO".into(),
             rating: 0,
             favorite: false,
@@ -830,7 +837,12 @@ mod tests {
             ..example(id)
         }));
         let index = Index::from_items(vec![], items);
-        let previews = |id| index.folder_previews(id).collect::<Vec<_>>();
+        let previews = |id| {
+            index
+                .folder_previews(id)
+                .map(|(p, _)| p)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(previews(2), ["5.jpg", "6.jpg", "7.jpg"].map(Path::new));
         assert_eq!(previews(1), [Path::new("5.jpg")]);
         assert!(previews(3).is_empty());

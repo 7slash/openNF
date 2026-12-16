@@ -1327,3 +1327,70 @@ fn same_path_digest_restores_only_an_unoccupied_unique_retained_file_without_key
     assert_eq!(items.iter().filter(|item| item.favorite).count(), 1);
     Ok(())
 }
+
+#[test]
+fn miniatures_follow_previews_and_upgrade_offline() -> Result<()> {
+    use image::{Rgb, RgbImage};
+    let f = Fixture::new()?;
+    let file = f.root.join("photo.png");
+    let picture = RgbImage::from_fn(180, 90, |_, y| {
+        if y < 45 {
+            Rgb([255, 0, 0])
+        } else {
+            Rgb([0, 0, 255])
+        }
+    });
+    picture.save(&file)?;
+    fs::copy(&file, f.root.join("copy.png"))?;
+    f.scan()?;
+    let items = f.library.items()?;
+    let first = items[0].miniature.as_ref().unwrap();
+    assert_eq!(first.dimensions(), (180, 90));
+    let pixels = first.bgra_pixels();
+    assert_eq!(pixels.dimensions(), (12, 6));
+    assert!(pixels[(6, 0)][2] > 240 && pixels[(6, 5)][0] > 240);
+    assert_eq!(items[1].miniature.as_ref().unwrap().bytes(), first.bytes());
+    // Simulate both an old schema and an interrupted or malformed cache.
+    fs::rename(&f.root, f.home.join("detached"))?;
+    f.library
+        .connect()?
+        .execute_batch("ALTER TABLE items DROP COLUMN miniature")?;
+    let library = Library::open(&f.home.join("data"))?;
+    library.connect()?.execute(
+        "UPDATE items SET miniature=x'FFFFFFFF' WHERE id=?",
+        [items[0].id],
+    )?;
+    let (_, offline, _) = library.snapshot()?;
+    for item in offline.iter().chain(library.items()?.iter()) {
+        assert_eq!(item.miniature.as_ref().unwrap().bytes(), first.bytes());
+    }
+    fs::rename(f.home.join("detached"), &f.root)?;
+    fs::rename(&file, f.root.join("moved.png"))?;
+    RgbImage::from_pixel(100, 180, Rgb([0, 255, 0])).save(f.root.join("copy.png"))?;
+    f.scan()?;
+    for item in library.items()? {
+        let mini = item.miniature.unwrap();
+        if item.path == Path::new("moved.png") {
+            assert_eq!(mini.bytes(), first.bytes());
+        } else {
+            assert_eq!(mini.dimensions(), (100, 180));
+            assert!(mini.bgra_pixels()[(0, 0)][1] > 240);
+        }
+    }
+    f.library.scan(
+        &f.root,
+        ScanOptions {
+            previews: false,
+            ..Default::default()
+        },
+        &AtomicBool::new(false),
+        |_, _| {},
+    )?;
+    assert!(
+        library
+            .items()?
+            .iter()
+            .all(|item| item.thumbnail.is_none() && item.miniature.is_none())
+    );
+    Ok(())
+}

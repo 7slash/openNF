@@ -3,11 +3,10 @@ use gpui::{
     App, AppContext, Bounds, ContentMask, Context, Entity, EntityId, IntoElement, ObjectFit,
     Pixels, Priority, RenderImage, Styled, Window, canvas, px, rgb, size,
 };
-use image::{Frame, ImageFormat, ImageReader, Limits};
+use image::Frame;
+use opennf::media::{Miniature, decode_preview};
 use std::{
     collections::HashMap,
-    fs::File,
-    io::BufReader,
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -28,10 +27,12 @@ const EDGES: [u32; 10] = [
     960,
     opennf::media::PreviewMode::Large.edge(),
 ];
-const WORKERS: usize = 2;
-const QUEUE_LIMIT: usize = 12;
-const UPLOAD_LIMIT: usize = 6;
-const UPLOAD_BYTES: usize = 1024 * 1024;
+const WORKERS: usize = 4;
+const QUEUE_LIMIT: usize = 32;
+// A dense Retina grid can expose 17 new images every other frame.
+// Allow a row to finish in two frames, still bounding large texture bursts.
+const UPLOAD_LIMIT: usize = 12;
+const UPLOAD_BYTES: usize = 2 * 1024 * 1024;
 const CACHE_LIMIT: usize = 384;
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const AHEAD_BYTES: usize = 8 * 1024 * 1024;
@@ -95,6 +96,9 @@ impl Uploads {
 pub(super) struct Previews {
     frame: u64,
     ready: [HashMap<Arc<Path>, Entry>; EDGES.len()],
+    // Only keep the tiny GPU images while they are in use. The compact
+    // source pixels live with their catalog items, outside the LRU.
+    miniatures: HashMap<Arc<Path>, (u64, Arc<RenderImage>)>,
     bytes: usize,
     pending: Vec<(Demand, Key)>,
     running: HashMap<Key, (u64, Demand)>,
@@ -106,16 +110,19 @@ pub(super) struct Previews {
     #[cfg(all(feature = "visual-test", target_os = "macos"))]
     unresolved: usize,
     #[cfg(all(feature = "visual-test", target_os = "macos"))]
+    blurred: usize,
+    #[cfg(all(feature = "visual-test", target_os = "macos"))]
     started: usize,
 }
 
 impl Previews {
     #[cfg(all(feature = "visual-test", target_os = "macos"))]
-    pub(super) fn stats(&self) -> (usize, usize) {
-        (self.unresolved, self.started)
+    pub(super) fn stats(&self) -> (usize, usize, usize) {
+        (self.unresolved, self.blurred, self.started)
     }
 
     pub(super) fn begin_frame(&mut self) {
+        self.miniatures.retain(|_, (seen, _)| *seen == self.frame);
         self.frame += 1;
         self.pending.clear();
         self.next_row.clear();
@@ -142,32 +149,69 @@ impl Previews {
 
     pub(super) fn get(
         &mut self,
-        path: &Path,
+        (path, miniature): (&Path, Option<&Miniature>),
         bounds: Bounds<Pixels>,
         w: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<Arc<RenderImage>> {
+    ) -> Option<Preview> {
         let level = level_for(bounds.size.width.max(bounds.size.height), w.scale_factor());
         if let Some(entry) = self.ready[level].get_mut(path) {
             let deferred = self.uploads.deferred;
-            let result = self.uploads.admit(entry, self.frame);
-            #[cfg(all(feature = "visual-test", target_os = "macos"))]
-            if result.is_none() && entry.image.is_some() {
-                self.unresolved += 1;
+            if let Some(image) = self.uploads.admit(entry, self.frame) {
+                return Some(Preview::Full(image));
             }
             if !deferred && self.uploads.deferred {
                 w.request_animation_frame();
             }
-            return result;
+        } else {
+            let distance = f32::from(bounds.center().y - w.viewport_size().height / 2.).abs();
+            self.request(path, level, Demand::Visible(distance as u32), w, cx);
         }
 
+        // A size or view change can leave an already resident version. Keep
+        // using it until the requested level is ready, without another upload.
+        for entries in self.ready.iter_mut().rev() {
+            if let Some(entry) = entries.get_mut(path)
+                && entry.painted != 0
+                && entry.painted + 1 >= self.frame
+                && let Some(image) = &entry.image
+            {
+                entry.seen = self.frame;
+                entry.painted = self.frame;
+                return Some(Preview::Full(image.clone()));
+            }
+        }
+
+        let Some(mini) = miniature else {
+            #[cfg(all(feature = "visual-test", target_os = "macos"))]
+            {
+                self.unresolved += 1;
+            }
+            return None;
+        };
         #[cfg(all(feature = "visual-test", target_os = "macos"))]
         {
-            self.unresolved += 1;
+            self.blurred += 1;
         }
-        let distance = f32::from(bounds.center().y - w.viewport_size().height / 2.).abs();
-        self.request(path, level, Demand::Visible(distance as u32), w, cx);
-        None
+        // A maximum of 14x14 BGRA pixels including padding. These tiny
+        // uploads never compete with the full-size per-frame budget.
+        let image = if let Some((seen, image)) = self.miniatures.get_mut(path) {
+            *seen = self.frame;
+            image.clone()
+        } else {
+            let pixels = mini.bgra_pixels();
+            let (w, h) = pixels.dimensions();
+            // GPUI samples linearly right up to the atlas tile boundary.
+            // Duplicate the edges so adjacent tiles cannot bleed into it.
+            let padded = image::RgbaImage::from_fn(w + 2, h + 2, |x, y| {
+                *pixels.get_pixel(x.clamp(1, w) - 1, y.clamp(1, h) - 1)
+            });
+            let image = Arc::new(RenderImage::new([Frame::new(padded)]));
+            self.miniatures
+                .insert(path.into(), (self.frame, image.clone()));
+            image
+        };
+        Some(Preview::Blurred(image, mini.dimensions()))
     }
 
     pub(super) fn look_ahead<'a>(
@@ -188,8 +232,8 @@ impl Previews {
         // the viewport before the images, especially on a direction change.
         // Visible paints promote requests and take first claim on uploads.
         let edge_row = if columns > 1 { columns } else { 0 };
-        let count = columns
-            .max(QUEUE_LIMIT)
+        let count = (2 * columns)
+            .clamp(12, QUEUE_LIMIT)
             .min(AHEAD_BYTES / (4 * (EDGES[level] as usize).pow(2)));
         for n in 0..edge_row + count {
             let i = if self.backwards {
@@ -300,7 +344,7 @@ impl Previews {
     fn pump(&mut self, view: EntityId, cx: &mut Context<Self>) {
         while self.running.len() < WORKERS && !self.pending.is_empty() {
             // Leave a worker available when a new viewport needs a visible image.
-            if self.pending[0].0 == Demand::Ahead && !self.running.is_empty() {
+            if self.pending[0].0 == Demand::Ahead && self.running.len() >= WORKERS - 1 {
                 break;
             }
             let (demand, key) = self.pending.remove(0);
@@ -381,32 +425,37 @@ fn image_bytes(image: &RenderImage) -> usize {
 }
 
 fn decode(key: &Key) -> anyhow::Result<Arc<RenderImage>> {
-    let file = File::open(&key.path)?;
-    let meta = file.metadata()?;
-    anyhow::ensure!(meta.is_file() && meta.len() <= 4 * 1024 * 1024);
-    let format = match key.path.extension().and_then(|ext| ext.to_str()) {
-        Some("jpg") => ImageFormat::Jpeg,
-        Some("png") => ImageFormat::Png,
-        _ => anyhow::bail!("Unknown catalog preview format"),
-    };
-    let mut reader = ImageReader::with_format(BufReader::new(file), format);
-    let mut limits = Limits::default();
-    limits.max_image_width = EDGES.last().copied();
-    limits.max_image_height = EDGES.last().copied();
-    reader.limits(limits);
-    let image = reader.decode()?;
-    let edge = EDGES[key.level];
-    let mut pixels = if image.width().max(image.height()) > edge {
-        image.thumbnail(edge, edge)
-    } else {
-        image
-    }
-    .into_rgba8();
-    // GPUI RenderImage takes BGRA frames.
-    for pixel in pixels.pixels_mut() {
-        pixel.0.swap(0, 2);
-    }
+    let pixels = decode_preview(&key.path, EDGES[key.level])?;
     Ok(Arc::new(RenderImage::new([Frame::new(pixels)])))
+}
+
+pub(super) enum Preview {
+    Full(Arc<RenderImage>),
+    Blurred(Arc<RenderImage>, (u32, u32)),
+}
+
+impl Preview {
+    pub(super) fn paint(self, bounds: Bounds<Pixels>, fit: ObjectFit, w: &mut Window) -> bool {
+        let (image, clip, rect) = match self {
+            Self::Full(image) => {
+                let rect = fit.get_bounds(bounds, image.size(0));
+                (image, bounds, rect)
+            }
+            Self::Blurred(image, (width, height)) => {
+                let rect = fit.get_bounds(bounds, size(width.into(), height.into()));
+                let pixels = image.size(0);
+                let dx = rect.size.width / (u32::from(pixels.width) - 2) as f32;
+                let dy = rect.size.height / (u32::from(pixels.height) - 2) as f32;
+                let padded = Bounds::centered_at(
+                    rect.center(),
+                    size(rect.size.width + dx * 2., rect.size.height + dy * 2.),
+                );
+                (image, rect.intersect(&bounds), padded)
+            }
+        };
+        w.paint_image(clip, rect, Default::default(), image, 0, false)
+            .is_ok()
+    }
 }
 
 pub(super) fn grid_uploads(cache: Entity<Previews>) -> impl IntoElement {
@@ -419,7 +468,7 @@ pub(super) fn grid_uploads(cache: Entity<Previews>) -> impl IntoElement {
 
 pub(super) fn paint(
     cache: &Entity<Previews>,
-    path: &Path,
+    source: (&Path, Option<&Miniature>),
     bounds: Bounds<Pixels>,
     w: &mut Window,
     cx: &mut App,
@@ -427,17 +476,16 @@ pub(super) fn paint(
     if bounds.is_empty() || !w.content_mask().bounds.intersects(&bounds) {
         return true;
     }
-    let Some(image) = cache.update(cx, |cache, cx| cache.get(path, bounds, w, cx)) else {
+    let Some(image) = cache.update(cx, |cache, cx| cache.get(source, bounds, w, cx)) else {
         return false;
     };
-    let fit = ObjectFit::Contain.get_bounds(bounds, image.size(0));
-    w.paint_image(bounds, fit, Default::default(), image, 0, false)
-        .is_ok()
+    image.paint(bounds, ObjectFit::Contain, w)
 }
 
 pub(super) fn thumbnail(
     cache: &Entity<Previews>,
     path: PathBuf,
+    miniature: Option<Miniature>,
     icon: &'static str,
     icon_size: f32,
     color: u32,
@@ -446,7 +494,7 @@ pub(super) fn thumbnail(
     canvas(
         |_, _, _| (),
         move |bounds, _, w, cx| {
-            if !paint(&cache, &path, bounds, w, cx) {
+            if !paint(&cache, (&path, miniature.as_ref()), bounds, w, cx) {
                 let icon_bounds =
                     Bounds::centered_at(bounds.center(), size(px(icon_size), px(icon_size)));
                 let _ = w.paint_svg(

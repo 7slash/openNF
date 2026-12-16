@@ -11,6 +11,8 @@ mod buffered;
 mod documents;
 mod movie;
 mod photo;
+mod preview;
+pub use preview::{Miniature, decode_preview};
 #[cfg(test)]
 mod tests;
 

@@ -9,7 +9,7 @@ use chrono::{DateTime, Local, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::{Catalog, Library, ScanOptions, checksums, encode, identity, source_name, sources};
-use crate::media::{PreviewMode, clean_cached_exif, open_zip};
+use crate::media::{Miniature, PreviewMode, clean_cached_exif, open_zip};
 
 mod previews;
 
@@ -121,7 +121,7 @@ pub(super) fn run(
         "CREATE TEMP TABLE staged (
             path BLOB PRIMARY KEY, folder INTEGER, archived INTEGER,
             size INTEGER, modified INTEGER, nanos INTEGER, created INTEGER,
-            thumbnail TEXT, details TEXT, file_key TEXT, checksum TEXT,
+            thumbnail TEXT, miniature BLOB, details TEXT, file_key TEXT, checksum TEXT,
             finder_tags TEXT, finder_color INTEGER
          ) WITHOUT ROWID;",
     )?;
@@ -266,18 +266,18 @@ pub(super) fn run(
         Vec::new()
     };
     tx.execute(
-        "INSERT INTO items(catalog_id,path,folder,archived,size,modified,nanos,created,thumbnail,details,
+        "INSERT INTO items(catalog_id,path,folder,archived,size,modified,nanos,created,thumbnail,miniature,details,
             file_key,checksum,finder_tags,finder_color)
-         SELECT ?,path,folder,archived,size,modified,nanos,created,thumbnail,details,
+         SELECT ?,path,folder,archived,size,modified,nanos,created,thumbnail,miniature,details,
             file_key,checksum,finder_tags,finder_color FROM staged WHERE true
          ON CONFLICT(catalog_id,path) DO UPDATE SET
             folder=excluded.folder, archived=excluded.archived, size=excluded.size,
             modified=excluded.modified, nanos=excluded.nanos, created=excluded.created,
-            thumbnail=excluded.thumbnail, details=excluded.details, file_key=excluded.file_key,
+            thumbnail=excluded.thumbnail, miniature=excluded.miniature, details=excluded.details, file_key=excluded.file_key,
             checksum=excluded.checksum, finder_tags=excluded.finder_tags, finder_color=excluded.finder_color
-         WHERE (folder,archived,size,modified,nanos,created,thumbnail,details,file_key,checksum,finder_tags,finder_color) IS NOT
+         WHERE (folder,archived,size,modified,nanos,created,thumbnail,miniature,details,file_key,checksum,finder_tags,finder_color) IS NOT
                (excluded.folder,excluded.archived,excluded.size,excluded.modified,excluded.nanos,
-                excluded.created,excluded.thumbnail,excluded.details,excluded.file_key,excluded.checksum,
+                excluded.created,excluded.thumbnail,excluded.miniature,excluded.details,excluded.file_key,excluded.checksum,
                 excluded.finder_tags,excluded.finder_color)",
         [catalog.id],
     )?;
@@ -362,6 +362,7 @@ struct Entry {
     nanos: u32,
     created: i64,
     thumbnail: Option<String>,
+    miniature: Option<Miniature>,
     details: String,
     key: Option<String>,
     checksum: Option<String>,
@@ -547,7 +548,7 @@ impl Scanner<'_> {
         // File identity survives a parent rename. The reader depends on the
         // extension, so never carry a preview from one format to another.
         let mut statement = self.db.prepare_cached(
-            "SELECT path,thumbnail,details FROM items WHERE catalog_id=? AND file_key=?
+            "SELECT path,thumbnail,details,miniature FROM items WHERE catalog_id=? AND file_key=?
              AND size=? AND modified=? AND nanos=? AND created=? AND folder=0 AND archived=0
              AND (? IS NULL OR checksum=?)",
         )?;
@@ -572,6 +573,13 @@ impl Scanner<'_> {
                 None => cache.preview_version == PREVIEW_VERSION,
             };
             if reusable {
+                if thumbnail.is_some() {
+                    entry.miniature = row
+                        .get_ref(3)?
+                        .as_blob()
+                        .ok()
+                        .and_then(Miniature::from_bytes);
+                }
                 entry.thumbnail = thumbnail;
                 entry.details = clean_cached_exif(relative, row.get(2)?);
                 return Ok(true);
@@ -598,11 +606,11 @@ impl Scanner<'_> {
     fn stage(&mut self, relative: &Path, entry: &Entry) -> Result<()> {
         // ZIPs may contain directory records in addition to children with implied parents.
         let added = self.db.prepare_cached(
-            "INSERT INTO staged(path,folder,archived,size,modified,nanos,created,thumbnail,details,
+            "INSERT INTO staged(path,folder,archived,size,modified,nanos,created,thumbnail,miniature,details,
                 file_key,checksum,finder_tags,finder_color)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO NOTHING"
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO NOTHING"
         )?.execute(params![encode(relative),entry.folder,entry.archived,entry.size,entry.modified,
-                            entry.nanos,entry.created,entry.thumbnail,entry.details,entry.key,
+                            entry.nanos,entry.created,entry.thumbnail,entry.miniature.as_ref().map(Miniature::bytes),entry.details,entry.key,
                             entry.checksum,entry.finder_tags,entry.finder_color])?;
         if added != 0 {
             self.catalog.count += 1;

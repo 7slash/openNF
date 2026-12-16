@@ -21,7 +21,7 @@ pub(super) fn preview(
 
 pub(super) fn paint<'a>(
     cache: &Entity<cache::Previews>,
-    previews: impl Iterator<Item = &'a Path>,
+    previews: impl Iterator<Item = (&'a Path, Option<&'a opennf::media::Miniature>)>,
     bounds: Bounds<Pixels>,
     selected: bool,
     w: &mut Window,
@@ -83,7 +83,7 @@ pub(super) fn paint<'a>(
     let paper = (width * 0.012).clamp(px(1.), px(4.));
     let mut previews = previews.peekable();
     let mut i = 0;
-    while let Some(path) = previews.next() {
+    while let Some(source) = previews.next() {
         let single = i == 0 && previews.peek().is_none();
         let frame = Bounds::new(
             at(0.045 + i as f32 * 0.31, 0.18),
@@ -97,10 +97,9 @@ pub(super) fn paint<'a>(
         if photo.is_empty() || !w.content_mask().bounds.intersects(&photo) {
             continue;
         }
-        if let Some(image) = cache.update(cx, |cache, cx| cache.get(path, photo, w, cx)) {
+        if let Some(image) = cache.update(cx, |cache, cx| cache.get(source, photo, w, cx)) {
             w.paint_quad(fill(frame, rgb(0xf3f1eb)));
-            let fit = ObjectFit::Cover.get_bounds(photo, image.size(0));
-            let _ = w.paint_image(photo, fit, Default::default(), image, 0, false);
+            image.paint(photo, ObjectFit::Cover, w);
         }
     }
     layer(w, true, 0x30435f, 0x1c293d);
