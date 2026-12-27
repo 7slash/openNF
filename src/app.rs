@@ -26,6 +26,7 @@ mod dialogs;
 mod edits;
 mod filters;
 mod folder;
+mod fullscreen;
 mod jobs;
 mod library;
 mod list;
@@ -34,6 +35,7 @@ mod menus;
 mod motion;
 mod navigation;
 mod originals;
+mod photo;
 mod scrollbar;
 mod searches;
 mod selection;
@@ -178,6 +180,7 @@ enum Cmd {
     DeleteCollection,
     Membership(i64, bool),
     Mode(Mode),
+    FullScreenGallery,
     Sidebar,
     Inspector,
     Zoom(i32),
@@ -239,6 +242,7 @@ pub struct Workspace {
     collection_name: Entity<TextField>,
     index: Arc<Index>,
     cache: Entity<cache::Previews>,
+    photo: photo::Photo,
     query: Option<jobs::Query>,
     checking: bool,
     recheck_mounts: bool,
@@ -251,6 +255,7 @@ pub struct Workspace {
     desc: bool,
     mode: Mode,
     return_mode: Mode,
+    presentation: Option<fullscreen::Presentation>,
     zoom: i32,
     sidebar: bool,
     sidebar_width: f32,
@@ -386,6 +391,7 @@ impl Workspace {
             collection_name,
             index: Arc::default(),
             cache: cache::Previews::new(cx),
+            photo: photo::Photo::default(),
             query: None,
             checking: false,
             recheck_mounts: false,
@@ -398,6 +404,7 @@ impl Workspace {
             sort,
             desc,
             return_mode: Mode::Grid,
+            presentation: None,
             zoom,
             inspector,
             results: Arc::default(),
@@ -599,6 +606,7 @@ impl Workspace {
                     | Cmd::Open
                     | Cmd::OpenWith
                     | Cmd::QuickLook
+                    | Cmd::FullScreenGallery
                     | Cmd::FinderTags
                     | Cmd::SaveFinderTags
                     | Cmd::Organize
@@ -674,6 +682,7 @@ impl Workspace {
                 }
             }
             Cmd::Mode(m) => self.set_mode(m, cx),
+            Cmd::FullScreenGallery => self.toggle_presentation(window, cx),
             Cmd::Sidebar => {
                 self.sidebar_drag = None;
                 self.sidebar = !self.sidebar;
@@ -808,6 +817,13 @@ impl Workspace {
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let key = k.key.as_str();
+        if self.presentation.is_some() {
+            if !k.modifiers.platform && !k.modifiers.control && !k.modifiers.alt {
+                self.presentation_key(key, w, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.dialog.is_some() {
             match key {
                 "escape" => self.command(Cmd::Dismiss, w, cx),

@@ -46,6 +46,7 @@ impl AssetSource for Assets {
                     "details" => "M3 4h6v6H3zM13 5h8m-8 4h5M3 14h6v6H3zM13 15h8m-8 4h5",
                     "columns" => "M2 5q0-1 1-1h18q1 0 1 1v14q0 1-1 1H3q-1 0-1-1zM9 4v16m6-16v16",
                     "gallery" => "M3 4h18v12H3zM3 20h4m3 0h4m3 0h4",
+                    "fullscreen" => "M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5",
                     "inspector" => "M3 5q0-1 1-1h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1zM14 4v16",
                     "sidebar" => "M3 5q0-1 1-1h16q1 0 1 1v14q0 1-1 1H4q-1 0-1-1zM9 4v16",
                     "image" => {

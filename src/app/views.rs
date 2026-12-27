@@ -15,7 +15,7 @@ fn label_color(color: u8) -> u32 {
 }
 
 impl Workspace {
-    fn preview(&self, item: &Item, icon_size: f32) -> Div {
+    pub(super) fn preview(&self, item: &Item, icon_size: f32) -> Div {
         let (key, _, color) = kind_style(item.kind);
         let base = col()
             .size_full()
@@ -455,7 +455,12 @@ impl Workspace {
                 .size_full()
                 .justify_center()
                 .items_center()
-                .child(div().w_full().h(px(190.)).child(self.preview(item, 48.)))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(190.))
+                        .child(self.photo_preview(item, Some(48.))),
+                )
                 .child(
                     bold(name(item).into_owned(), 13., TEXT)
                         .max_w_full()
@@ -562,6 +567,7 @@ impl Workspace {
             .track_scroll(&self.filmstrip)
             .child(track);
         let item = self.current().unwrap();
+        let photo = self.presentable(item);
         let panel = col()
             .flex_1()
             .min_h_0()
@@ -580,10 +586,19 @@ impl Workspace {
                     )
                     .child(
                         div()
+                            .id("gallery-preview")
+                            .debug_selector(|| "gallery-preview".into())
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .child(self.preview(item, 76.)),
+                            .when(photo, |v| {
+                                v.on_click(cx.listener(|s, e: &ClickEvent, w, cx| {
+                                    if e.click_count() == 2 {
+                                        s.command(Cmd::FullScreenGallery, w, cx);
+                                    }
+                                }))
+                            })
+                            .child(self.photo_preview(item, Some(76.))),
                     )
                     .child(
                         icon_btn("next-item", "next", "Next", false)
@@ -592,21 +607,47 @@ impl Workspace {
             )
             .child(
                 row()
+                    .relative()
                     .w_full()
                     .justify_center()
                     .gap(px(14.))
                     .h(px(46.))
+                    .px(px(48.))
                     .flex_none()
                     .child(
                         label(name(item).into_owned(), 13., TEXT)
+                            .min_w_0()
                             .max_w(relative(0.7))
                             .text_ellipsis_middle(),
                     )
-                    .child(label(
-                        format!("{} / {}", self.selected + 1, self.results.len()),
-                        12.,
-                        FAINT,
-                    )),
+                    .child(
+                        label(
+                            format!("{} / {}", self.selected + 1, self.results.len()),
+                            12.,
+                            FAINT,
+                        )
+                        .flex_none(),
+                    )
+                    .when(photo, |v| {
+                        v.child(
+                            icon_btn(
+                                "present-photo",
+                                "fullscreen",
+                                if cfg!(target_os = "macos") {
+                                    "Full Screen Gallery (⌘ Return) · Esc to exit"
+                                } else {
+                                    "Full Screen Gallery (Ctrl+Enter) · Esc to exit"
+                                },
+                                false,
+                            )
+                            .absolute()
+                            .right(px(12.))
+                            .top(px(8.5))
+                            .aria_label("Full Screen Gallery")
+                            .debug_selector(|| "present-photo".into())
+                            .on_click(click(Cmd::FullScreenGallery, cx)),
+                        )
+                    }),
             )
             .child(strip);
         self.motion.gallery(panel, &self.filmstrip)
@@ -884,7 +925,7 @@ impl Workspace {
                     .rounded(px(6.))
                     .overflow_hidden()
                     .cursor_pointer()
-                    .child(self.preview(item, 48.))
+                    .child(self.photo_preview(item, Some(48.)))
                     .on_click(click(Cmd::Mode(Mode::Gallery), cx)),
             );
         }
