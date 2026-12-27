@@ -342,6 +342,11 @@ impl Workspace {
         );
         modal("Shortcuts & search",cx).w(px(612.))
             .child(row().gap(px(20.)).child(browse).child(manage))
+            .child(row().gap(px(5.))
+                .child(label(if cfg!(target_os = "macos") { "⌘ Return" } else { "Ctrl Enter" },12.,ACCENT).w(px(108.)))
+                .child(label("Full Screen Gallery",12.5,TEXT).flex_1())
+                .child(label("← →",12.,ACCENT)).child(label("Browse",12.5,TEXT).mr(px(16.)))
+                .child(label("Esc",12.,ACCENT)).child(label("Exit",12.5,TEXT)))
             .child(line()).child(bold("Search syntax",14.,TEXT))
             .child(body("Use quotes for phrases, minus to exclude and OR for alternatives. Click the magnifier to choose catalogs. The bookmark saves your search and its scope."))
             .child(col().gap(px(5.)).bg(rgb(PANEL)).rounded(px(6.)).p(px(11.))
@@ -575,6 +580,15 @@ impl Workspace {
                     },
                     "open",
                     Cmd::Open,
+                    false,
+                    cx,
+                ));
+            }
+            if self.presentable(item) {
+                m = m.child(option(
+                    "Full Screen Gallery",
+                    "fullscreen",
+                    Cmd::FullScreenGallery,
                     false,
                     cx,
                 ));

@@ -471,6 +471,30 @@ fn extracts_photoshop_thumbnail_from_a_named_resource() {
 }
 
 #[test]
+fn original_display_preserves_straight_alpha_and_bounds_panorama_textures() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("transparent.png");
+    image::RgbaImage::from_pixel(1400, 25, image::Rgba([200, 40, 20, 128]))
+        .save(&path)
+        .unwrap();
+    for pixels in [
+        decode_original(&path).unwrap(),
+        photo::portable_original(&path, image::ImageFormat::Png).unwrap(),
+    ] {
+        assert_eq!(pixels.dimensions(), (1400, 25));
+        let [blue, green, red, alpha] = pixels.get_pixel(10, 10).0;
+        assert_eq!(alpha, 128);
+        // Native BGRA conversion may round when undoing premultiplication.
+        assert!(blue.abs_diff(20) <= 1 && green.abs_diff(40) <= 1 && red.abs_diff(200) <= 1);
+    }
+    let wide = scratch.0.join("panorama.png");
+    image::RgbImage::new(20_480, 10).save(&wide).unwrap();
+    assert_eq!(decode_original(&wide).unwrap().dimensions(), (16_384, 8));
+    assert!(decode_original(&scratch.write("empty.jpg", [])).is_err());
+    assert!(decode_original(&scratch.write("invalid.jpg", b"invalid")).is_err());
+}
+
+#[test]
 fn embedded_mode_uses_the_camera_jpeg_and_generated_modes_use_the_original() {
     use exif::{Field, In, Tag, Value, experimental::Writer};
     use image::ImageEncoder;
@@ -504,6 +528,13 @@ fn embedded_mode_uses_the_camera_jpeg_and_generated_modes_use_the_original() {
         ))
         .unwrap();
     let path = scratch.write("camera.jpg", jpeg);
+    for full in [
+        decode_original(&path).unwrap(),
+        photo::portable_original(&path, image::ImageFormat::Jpeg).unwrap(),
+    ] {
+        assert_eq!(full.dimensions(), (400, 800));
+        assert!(full.get_pixel(10, 10)[0] > 180); // Blue in BGRA, unlike the red embedded JPEG.
+    }
     for (mode, dimensions, channel) in [
         (PreviewMode::Embedded, (24, 48), 0),
         (PreviewMode::Small, (128, 256), 2),

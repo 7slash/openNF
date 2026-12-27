@@ -625,6 +625,44 @@ impl Render for Workspace {
             self.smooth_scroll && matches!(self.dialog, None | Some(Dialog::Organize)),
         );
         self.cache.update(cx, |cache, _| cache.begin_frame());
+        self.sync_presentation(w, cx);
+        self.prepare_photo(cx);
+        let root = col()
+            .id("root")
+            .key_context("Workspace")
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .track_focus(&self.focus)
+            .map(|e| self.menu_actions(e, cx))
+            .text_color(rgb(TEXT))
+            .text_size(px(13.))
+            .line_height(relative(1.32))
+            .on_action(cx.listener(|s, _: &crate::CloseWindow, w, cx| {
+                if s.ready_to_close(cx) {
+                    w.remove_window();
+                }
+            }))
+            .on_action(cx.listener(|s, _: &crate::Quit, _, cx| {
+                cx.stop_propagation();
+                if s.ready_to_close(cx) {
+                    cx.quit();
+                }
+            }))
+            .capture_key_down(cx.listener(|s, _, _, _| s.motion.cancel()))
+            .on_key_down(cx.listener(Self::key));
+        if self.presentation.is_some() {
+            return root
+                .bg(rgb(0x000000))
+                .debug_selector(|| "fullscreen-gallery".into())
+                .on_mouse_move(cx.listener(|s, _, w, cx| s.hide_idle_cursor(w, cx)))
+                .on_click(cx.listener(|s, e: &ClickEvent, w, cx| {
+                    if e.click_count() == 2 {
+                        s.toggle_presentation(w, cx);
+                    }
+                }))
+                .child(self.photo_preview(self.current().unwrap(), None));
+        }
         let width = f32::from(w.viewport_size().width);
         let client = cfg!(target_os = "linux")
             && matches!(w.window_decorations(), Decorations::Client { .. });
@@ -657,29 +695,7 @@ impl Render for Workspace {
             .when(self.sidebar, |v| v.child(self.sidebar(sidebar_width, cx)))
             .child(main)
             .when(right, |v| v.child(self.inspector(cx)));
-        col()
-            .id("root")
-            .key_context("Workspace")
-            .relative()
-            .size_full()
-            .overflow_hidden()
-            .track_focus(&self.focus)
-            .map(|e| self.menu_actions(e, cx))
-            .bg(rgb(BASE))
-            .text_color(rgb(TEXT))
-            .text_size(px(13.))
-            .line_height(relative(1.32))
-            .on_action(cx.listener(|s, _: &crate::CloseWindow, w, cx| {
-                if s.ready_to_close(cx) {
-                    w.remove_window();
-                }
-            }))
-            .on_action(cx.listener(|s, _: &crate::Quit, _, cx| {
-                cx.stop_propagation();
-                if s.ready_to_close(cx) {
-                    cx.quit();
-                }
-            }))
+        root.bg(rgb(BASE))
             .on_action(cx.listener(|s, _: &crate::Find, w, cx| {
                 if s.dialog.is_none() {
                     s.search.focus_handle(cx).focus(w, cx)
@@ -690,8 +706,6 @@ impl Render for Workspace {
                     s.command(Cmd::New, w, cx)
                 }
             }))
-            .capture_key_down(cx.listener(|s, _, _, _| s.motion.cancel()))
-            .on_key_down(cx.listener(Self::key))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
                 if let Some(drag) = &s.drag {
                     if e.dragging() {

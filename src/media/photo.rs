@@ -17,6 +17,11 @@ const MAX_DECODED: u64 = 160 * 1024 * 1024;
 const MAX_METADATA: u64 = 8 * 1024 * 1024;
 static DECODES: LargeBuffers = LargeBuffers::new();
 
+// One selected image can use its own texture. GPUI's Metal and D3D11
+// backends limit either dimension to 16384. Bound the BGRA buffer too.
+const TEXTURE_EDGE: u32 = 16_384;
+const MAX_PIXELS: u64 = 64 * 1024 * 1024;
+
 // Keep the per-file allocation limits from multiplying by the entire pool.
 // Input and decoded allocations have separate budgets, always acquired in that order.
 struct LargeBuffers {
@@ -56,6 +61,54 @@ pub(super) fn raster_format(ext: &str) -> Option<ImageFormat> {
         _ => ImageFormat::from_extension(ext),
     }
     .filter(|f| f.reading_enabled())
+}
+
+/// Decode the primary image of a verified original for display. Return oriented
+/// BGRA pixels without writing a preview or using the catalog's scan preset.
+pub fn decode_original(path: &Path) -> Result<image::RgbaImage> {
+    let ext = super::extension(path);
+    ensure!(Kind::from_extension(&ext) == Kind::Image);
+    let format = raster_format(&ext);
+    let meta = path.metadata()?;
+    ensure!(meta.is_file() && meta.len() > 0);
+    let _pixels = DECODES.reserve();
+    #[cfg(target_os = "macos")]
+    if let Some(image) = crate::platform::decode_original(
+        path,
+        format == Some(ImageFormat::Tiff),
+        TEXTURE_EDGE,
+        MAX_PIXELS,
+    ) {
+        return Ok(image);
+    }
+    let format = format.ok_or_else(|| anyhow::anyhow!("Unsupported image format"))?;
+    ensure!(meta.len() <= MAX_INPUT);
+    portable_original(path, format)
+}
+
+pub(super) fn portable_original(path: &Path, format: ImageFormat) -> Result<image::RgbaImage> {
+    let mut reader = ImageReader::open(path)?;
+    reader.set_format(format);
+    reader.limits(limits());
+    let mut decoder = reader.into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    ensure!(w > 0 && h > 0 && decoder.total_bytes() <= MAX_DECODED);
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    let edge = if u64::from(w) * u64::from(h) > MAX_PIXELS {
+        MAX_PIXELS.isqrt() as u32
+    } else {
+        TEXTURE_EDGE
+    };
+    if w.max(h) > edge {
+        image = image.thumbnail(edge, edge);
+    }
+    image.apply_orientation(orientation);
+    let mut pixels = image.into_rgba8();
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Ok(pixels)
 }
 
 pub(super) fn buffered(

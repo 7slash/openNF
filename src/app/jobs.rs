@@ -212,6 +212,9 @@ impl Workspace {
                 }
                 s.loc = location;
                 s.loading = false;
+                // A refresh or relink can retain the item ID but change the file.
+                s.photo.clear(cx);
+                s.reset_photo_failures();
                 let old = std::mem::replace(&mut s.index, index);
                 let old_rows = std::mem::take(&mut s.results);
                 let history = std::mem::take(&mut s.history);
@@ -310,6 +313,7 @@ impl Workspace {
                 s.mounted(&online);
                 if online != *s.index.online {
                     Arc::make_mut(&mut s.index).online = Arc::new(online);
+                    s.reset_photo_failures();
                     if s.loc.uses_availability() {
                         s.rebuild(s.current().map(|i| i.id), cx);
                     }

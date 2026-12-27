@@ -64,6 +64,13 @@ struct Entry {
     painted: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreviewState {
+    Pending,
+    Ready,
+    Failed,
+}
+
 #[derive(Default)]
 struct Uploads {
     count: usize,
@@ -128,6 +135,19 @@ impl Previews {
         self.next_row.clear();
         self.notified = false;
         self.uploads = Uploads::default();
+    }
+
+    // A failed local decode also completes the thumbnail stage. A damaged
+    // catalog preview must not prevent loading a good original.
+    pub(super) fn state(&self, path: &Path) -> PreviewState {
+        let mut state = PreviewState::Pending;
+        for entry in self.ready.iter().filter_map(|entries| entries.get(path)) {
+            if entry.image.is_some() {
+                return PreviewState::Ready;
+            }
+            state = PreviewState::Failed;
+        }
+        state
     }
 
     pub(super) fn new(cx: &mut App) -> Entity<Self> {

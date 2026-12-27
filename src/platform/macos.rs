@@ -67,6 +67,14 @@ unsafe extern "C" {
         context: *mut c_void,
         receive: ReceiveImage,
     ) -> usize;
+    fn opennf_decode_original(
+        path: *const c_char,
+        allow_tiff: bool,
+        edge: u32,
+        max_pixels: u64,
+        context: *mut c_void,
+        allocate: unsafe extern "C" fn(*mut c_void, u32, u32) -> *mut u8,
+    ) -> bool;
     fn opennf_decode_jpeg(
         bytes: *const u8,
         len: usize,
@@ -181,6 +189,34 @@ pub(crate) fn jpeg_thumbnail(
         )
     };
     (!data.is_empty()).then_some(data)
+}
+
+pub(crate) fn decode_original(
+    path: &Path,
+    allow_tiff: bool,
+    edge: u32,
+    max_pixels: u64,
+) -> Option<image::RgbaImage> {
+    unsafe extern "C" fn allocate(ctx: *mut c_void, w: u32, h: u32) -> *mut u8 {
+        // SAFETY: the caller passes a live, exclusive Option for this call.
+        let output = unsafe { &mut *ctx.cast::<Option<image::RgbaImage>>() };
+        output.insert(image::RgbaImage::new(w, h)).as_mut_ptr()
+    }
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut output = None;
+    // SAFETY: ImageIO checks the dimensions before calling allocate once,
+    // then draws w * h BGRA pixels directly into the buffer before returning.
+    let ok = unsafe {
+        opennf_decode_original(
+            path.as_ptr(),
+            allow_tiff,
+            edge,
+            max_pixels,
+            (&raw mut output).cast(),
+            allocate,
+        )
+    };
+    output.filter(|_| ok)
 }
 
 pub(crate) fn decode_jpeg(

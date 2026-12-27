@@ -89,15 +89,21 @@ Other predicates include `is:online` and `is:duplicate`. **Recent Files** uses t
 In **Settings → Scanning**, turn on **Save previews and metadata** to choose a default for new catalogs. You can also choose when starting a scan. For an existing catalog, connect its source, right-click the catalog and choose **Refresh catalog…**. Each catalog remembers its own choice.
 
 - **Embedded** uses the file’s built-in preview when available. It can save decoding time, though some cameras store very small thumbnails. If needed, openNF generates a preview. Both are capped at 640 px.
-- **256 px**, **640 px** (default) and **1280 px** set the maximum length of the longest edge. Choose 256 px to save space or 1280 px for more detail in Gallery. Smaller originals, embedded covers and previews supplied by other apps may be smaller than the selected size.
+- **256 px**, **640 px** (default) and **1280 px** set the maximum length of the longest edge. Choose 256 px to save space or 1280 px for more detail offline. Smaller originals, embedded covers and previews supplied by other apps may be smaller than the selected size.
 
 Changing the choice rebuilds previews on the next successful refresh. Adjusting the grid thumbnail size only changes the display. After upgrading an older catalog, refresh once with previews enabled to fill in missing previews, including HEIC photos. Existing saved images are reused when the choice stays the same.
 
-During fast scrolling, a blurry version of each saved preview can appear briefly while the sharper image loads. The first time you open an older library, openNF builds these small images from saved previews. Large libraries may take longer to open that first time. You can leave the original drive disconnected. Files without saved previews still show their file type icons.
+During fast scrolling, a blurry version of each saved preview can appear briefly while the sharper image loads. The first time you open an older library, openNF builds these small images from saved previews. Large libraries may take longer to open that first time. You can leave the original drive disconnected. The grid and filmstrip show file type icons for items without saved previews.
 
 ## Preview and use originals
 
-On macOS press **Space** for [Quick Look](https://developer.apple.com/documentation/quicklookui/qlpreviewpanel). A connected PDF can be paged through in Quick Look. If the source is offline, openNF can show the cached preview instead. **Gallery** works from catalog previews and is the Space shortcut on platforms without native previews.
+**Gallery**, **Full Screen Gallery**, **Columns** and the inspector show the selected image from its saved preview first. When the source is connected, openNF checks the drive and file identity and loads the original in the background, even if you scanned without saving previews. The original stays in memory only while needed. The saved preview size has no effect on its resolution.
+
+If the source is offline, the file was replaced or the format is unsupported, openNF keeps the saved preview when available. Reconnecting the source lets the current image upgrade automatically. Very large images may be reduced to fit memory and graphics limits.
+
+Choose **View → Full Screen Gallery** or press **Cmd + Return** on macOS or **Ctrl + Enter** on Windows and Linux. In Gallery, you can also double-click the large image or click the full-screen button beside the caption. Only the image appears on a black background. Use the arrow keys to browse images in the current results, **Space** to advance or **Home** and **End** to jump to the first or last image. Press **Escape** or double-click to return to the previous view with the last image selected.
+
+Outside Full Screen Gallery, press **Space** on macOS for [Quick Look](https://developer.apple.com/documentation/quicklookui/qlpreviewpanel). A connected PDF can be paged through in Quick Look. If the source is offline, openNF can show the cached preview instead. On Windows and Linux, **Space** toggles Gallery.
 
 On macOS, right-click a file and choose **Open With** to select an application or browse for another one. Drag a file or selection of available originals into Finder or another application. The destination controls the operation. openNF checks the entire selection in the background as the drag begins. If a slow drive or large selection is still being checked when the pointer leaves the window, retry with a pause before crossing the edge, or select fewer files. Virtual archive entries must be extracted first.
 
@@ -122,6 +128,8 @@ Use Cmd on macOS and Ctrl on Windows and Linux. Click the results first to use s
 | Cmd/Ctrl + D | Name or edit the current search |
 | Cmd/Ctrl + Alt + F | Choose search catalogs |
 | Cmd/Ctrl + 1 through 5 | Switch between the five views |
+| Cmd + Return / Ctrl + Enter | Toggle Full Screen Gallery |
+| Arrow keys, Space, Escape in Full Screen Gallery | Browse images, advance or exit |
 | Cmd/Ctrl + plus or minus | Enlarge or shrink grid thumbnails |
 | Cmd/Ctrl + Shift + L | Show All Items |
 | Arrow keys, Enter | Select and open or browse |

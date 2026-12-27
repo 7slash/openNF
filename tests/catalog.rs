@@ -367,6 +367,10 @@ fn heic_photos_keep_orientation_color_and_reusable_previews_offline() -> Result<
     );
     let original = fs::read(&path)?;
     assert_eq!(&original[4..8], b"ftyp");
+    let full = opennf::media::decode_original(&path)?;
+    assert_eq!(full.dimensions(), (512, 1024));
+    assert!(full.get_pixel(256, 160)[2] > 180);
+    assert!(full.get_pixel(256, 864)[0] > 180);
     fs::copy(&path, folder.join("copy.heif"))?;
     ws.scan("Camera")?;
     let first = ws.library.items()?;

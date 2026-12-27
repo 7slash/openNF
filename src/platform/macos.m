@@ -221,52 +221,65 @@ static void sendPreview(CGImageRef image, unsigned edge, void *context, ReceiveI
 
 typedef struct { unsigned width, height; } ImageSize;
 
+// Use the primary image and apply its orientation for both saved previews
+// and live viewing. Only the scanner can request an embedded thumbnail.
+static CGImageRef copyPhoto(CGImageSourceRef source, unsigned edge, uint64_t maxPixels,
+                            bool embedded, bool allowTiff, ImageSize *size) {
+    size_t index = CGImageSourceGetPrimaryImageIndex(source);
+    NSString *type = (__bridge NSString *)CGImageSourceGetType(source);
+    // A TIFF-shaped sensor mosaic isn't a developed image.
+    if (!type || (!allowTiff && [type isEqualToString:UTTypeTIFF.identifier]) ||
+        index >= CGImageSourceGetCount(source)) return NULL;
+    NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, index, NULL));
+    uint64_t w = [props[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedLongLongValue];
+    uint64_t h = [props[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedLongLongValue];
+    if (!w || !h || w > 32768 || h > 32768 || w * h > 128 * 1024 * 1024) return NULL;
+    if (w * h > maxPixels) edge = MIN(edge, (unsigned)sqrt(maxPixels));
+    CFStringRef mode = embedded ? kCGImageSourceCreateThumbnailFromImageIfAbsent
+                                : kCGImageSourceCreateThumbnailFromImageAlways;
+    NSDictionary *resize = @{
+        (__bridge NSString *)mode: @YES,
+        (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(MIN(edge, MAX(w, h)))
+    };
+    CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, index, (__bridge CFDictionaryRef)resize);
+    if (!image) return NULL;
+    if (CGImageSourceGetStatusAtIndex(source, index) != kCGImageStatusComplete) {
+        CGImageRelease(image);
+        return NULL;
+    }
+    if (size) {
+        unsigned orientation = [props[(__bridge NSString *)kCGImagePropertyOrientation] unsignedIntValue];
+        *size = orientation >= 5 && orientation <= 8 ? (ImageSize){h, w} : (ImageSize){w, h};
+    }
+    return image;
+}
+
 // Borrow the scanner's buffer for small photos. For large camera files use
 // a URL so ImageIO can seek straight to the preview without buffering a RAW.
+static CGImageSourceRef createPhotoSource(const char *path, const void *bytes, size_t length) {
+    NSDictionary *options = @{(__bridge NSString *)kCGImageSourceShouldCache: @NO};
+    if (bytes) {
+        CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, bytes, length, kCFAllocatorNull);
+        if (!data) return NULL;
+        CGImageSourceRef source = CGImageSourceCreateWithData(data, (__bridge CFDictionaryRef)options);
+        CFRelease(data);
+        return source;
+    }
+    NSURL *url = fileURL(path, NO);
+    return url ? CGImageSourceCreateWithURL((__bridge CFURLRef)url, (__bridge CFDictionaryRef)options) : NULL;
+}
+
 ImageSize opennf_image_thumbnail(const char *path, const void *bytes, size_t length,
                                  unsigned edge, bool embedded, void *context, ReceiveImage receive) {
     @autoreleasepool {
-        NSDictionary *options = @{(__bridge NSString *)kCGImageSourceShouldCache: @NO};
-        CGImageSourceRef source = NULL;
-        if (bytes) {
-            CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, bytes, length, kCFAllocatorNull);
-            if (!data) return (ImageSize){0};
-            source = CGImageSourceCreateWithData(data, (__bridge CFDictionaryRef)options);
-            CFRelease(data);
-        } else {
-            NSURL *url = fileURL(path, NO);
-            if (url) source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, (__bridge CFDictionaryRef)options);
-        }
+        CGImageSourceRef source = createPhotoSource(path, bytes, length);
         if (!source) return (ImageSize){0};
-        size_t index = CGImageSourceGetPrimaryImageIndex(source);
-        NSString *type = (__bridge NSString *)CGImageSourceGetType(source);
-        // A TIFF-shaped sensor mosaic isn't a developed image. Require a
-        // camera codec or the separate embedded-JPEG reader for those files.
-        if (!type || [type isEqualToString:UTTypeTIFF.identifier] || index >= CGImageSourceGetCount(source)) {
-            CFRelease(source);
-            return (ImageSize){0};
-        }
-        NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, index, NULL));
-        uint64_t w = [props[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedLongLongValue];
-        uint64_t h = [props[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedLongLongValue];
-        unsigned orientation = [props[(__bridge NSString *)kCGImagePropertyOrientation] unsignedIntValue];
         ImageSize size = {0};
-        if (w && h && w <= 32768 && h <= 32768 && w * h <= 128 * 1024 * 1024) {
-            CFStringRef mode = embedded ? kCGImageSourceCreateThumbnailFromImageIfAbsent
-                                        : kCGImageSourceCreateThumbnailFromImageAlways;
-            NSDictionary *resize = @{
-                (__bridge NSString *)mode: @YES,
-                (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
-                (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(MIN(edge, MAX(w, h)))
-            };
-            CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, index, (__bridge CFDictionaryRef)resize);
-            if (image) {
-                if (CGImageSourceGetStatusAtIndex(source, index) == kCGImageStatusComplete) {
-                    size = orientation >= 5 && orientation <= 8 ? (ImageSize){h, w} : (ImageSize){w, h};
-                    sendPreview(image, edge, context, receive);
-                }
-                CGImageRelease(image);
-            }
+        CGImageRef image = copyPhoto(source, edge, UINT64_MAX, embedded, false, &size);
+        if (image) {
+            sendPreview(image, edge, context, receive);
+            CGImageRelease(image);
         }
         CFRelease(source);
         return size;
@@ -410,6 +423,49 @@ static CGImageRef copyJPEGPreview(CGImageSourceRef source, unsigned width, unsig
     return image;
 }
 
+static bool drawBGRA(CGImageRef image, void *pixels, unsigned w, unsigned h) {
+    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(pixels, w, h, 8, w * 4, rgb,
+        kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst);
+    CGColorSpaceRelease(rgb);
+    if (!ctx) return false;
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), image);
+    CGContextRelease(ctx);
+    return true;
+}
+
+typedef uint8_t *(*AllocatePixels)(void *context, unsigned width, unsigned height);
+
+bool opennf_decode_original(const char *path, bool allowTiff, unsigned edge, uint64_t maxPixels,
+                            void *context, AllocatePixels allocate) {
+    @autoreleasepool {
+        CGImageSourceRef source = createPhotoSource(path, NULL, 0);
+        if (!source) return false;
+        CGImageRef image = copyPhoto(source, edge, maxPixels, false, allowTiff, NULL);
+        CFRelease(source);
+        if (!image) return false;
+        size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
+        bool ok = false;
+        if (w && h && w <= edge && h <= edge && w * h <= maxPixels) {
+            uint8_t *pixels = allocate(context, w, h);
+            ok = pixels && drawBGRA(image, pixels, w, h);
+            // GPUI expects straight alpha. Most photos are opaque.
+            CGImageAlphaInfo alpha = CGImageGetAlphaInfo(image);
+            if (ok && alpha != kCGImageAlphaNone && alpha != kCGImageAlphaNoneSkipFirst &&
+                alpha != kCGImageAlphaNoneSkipLast) {
+                for (size_t i = 0; i < w * h; ++i, pixels += 4) {
+                    unsigned a = pixels[3];
+                    if (!a || a == 255) continue;
+                    for (int c = 0; c < 3; ++c)
+                        pixels[c] = MIN(255, (pixels[c] * 255 + a / 2) / a);
+                }
+            }
+        }
+        CGImageRelease(image);
+        return ok;
+    }
+}
+
 // Saved JPEGs are already oriented. Downsample during decode, drawing straight
 // into the BGRA buffer used by GPUI instead of resampling a full RGB decode.
 bool opennf_decode_jpeg(const void *bytes, size_t length, unsigned width, unsigned height,
@@ -423,16 +479,9 @@ bool opennf_decode_jpeg(const void *bytes, size_t length, unsigned width, unsign
         CGImageRef image = copyJPEGPreview(source, width, height, 1, MAX(w,h), false);
         CFRelease(source);
         if (!image) return false;
-        CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        CGContextRef ctx = CGBitmapContextCreate(pixels, w, h, 8, w * 4, rgb,
-            kCGBitmapByteOrder32Little | (CGBitmapInfo)kCGImageAlphaPremultipliedFirst);
-        CGColorSpaceRelease(rgb);
-        if (ctx) {
-            CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), image);
-            CGContextRelease(ctx);
-        }
+        bool ok = drawBGRA(image, pixels, w, h);
         CGImageRelease(image);
-        return ctx != NULL;
+        return ok;
     }
 }
 

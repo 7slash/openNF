@@ -25,6 +25,11 @@ fn default_path() -> anyhow::Result<PathBuf> {
 }
 
 actions!(opennf, [Quit, CloseWindow, AddCatalog, Find]);
+
+// GPUI exposes idle cursor hiding on the platform, not on Window.
+struct HideCursor(Box<dyn Fn()>);
+impl Global for HideCursor {}
+
 fn bindings(cx: &mut App) {
     input::bind(cx);
     let mac = cfg!(target_os = "macos");
@@ -47,9 +52,13 @@ fn main() -> anyhow::Result<()> {
     if let Some(out) = env::var_os("OPENNF_RENDER") {
         return app::render_test(lib, prefs, PathBuf::from(out));
     }
-    gpui_platform::application()
+    let platform = gpui_platform::current_platform(false);
+    Application::with_platform(platform.clone())
         .with_assets(style::Assets)
         .run(move |cx| {
+            cx.set_global(HideCursor(Box::new(move || {
+                platform.hide_cursor_until_mouse_moves()
+            })));
             bindings(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {

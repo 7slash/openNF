@@ -44,7 +44,11 @@ Scans run in the background. You can browse the previous snapshot during a refre
 - Group catalogs by project and record where you store each drive. Drag the sidebar’s right edge to resize it. openNF remembers the width.
 - Rate, favorite or tag a selection, add notes to individual files and group items from different drives in a collection. Export the results or just the selection as CSV.
 
-On macOS, press **Space** for Quick Look. If the original is unavailable, Quick Look can show the saved preview. On Windows and Linux, Space toggles Gallery. Full-resolution viewing and playback require the original.
+**Gallery**, **Columns** and the inspector show the saved preview first. When the source is connected, openNF checks the selected image and loads the original in the background. You can still browse saved previews offline.
+
+For **Full Screen Gallery**, double-click the large image in Gallery or press **Cmd + Return** on macOS or **Ctrl + Enter** on Windows and Linux. Use the arrow keys to browse images and **Escape** to return to your previous view.
+
+On macOS, press **Space** for Quick Look. If the original is unavailable, Quick Look can show the saved preview. On Windows and Linux, Space toggles Gallery.
 
 ### Saved previews
 

@@ -44,6 +44,12 @@ pub fn render_test(lib: Library, prefs: Settings, output: PathBuf) -> anyhow::Re
     }
     if let Ok(menu) = std::env::var("OPENNF_DIALOG") {
         handle.update(&mut cx, |s, w, cx| match menu.as_str() {
+            // Render the image-only layout without moving the offscreen
+            // Metal window onto a real display.
+            "fullscreen-gallery" => {
+                s.presentation = Some(Default::default());
+                cx.notify();
+            }
             "finder" => s.command(Cmd::FinderTags, w, cx),
             "report" => {
                 if let Some(c) = s.index.sources.first() {

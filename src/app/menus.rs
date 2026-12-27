@@ -19,6 +19,7 @@ actions!(
         OrganizeCatalog,
         SearchCatalogs,
         QuickLook,
+        FullScreenGallery,
         OpenWith,
         FinderTags,
         RemoveCatalog,
@@ -133,6 +134,11 @@ impl Workspace {
             KeyBinding::new(key("cmd-shift-l", "ctrl-shift-l"), B::Library, None),
             KeyBinding::new(key("cmd-b", "ctrl-b"), B::Sidebar, None),
             KeyBinding::new(key("cmd-i", "ctrl-i"), B::Inspector, None),
+            KeyBinding::new(
+                key("cmd-enter", "ctrl-enter"),
+                FullScreenGallery,
+                Some("!TextField"),
+            ),
             KeyBinding::new(key("cmd-=", "ctrl-="), LargerThumbnails, None),
             KeyBinding::new(key("cmd-+", "ctrl-+"), LargerThumbnails, None),
             KeyBinding::new(key("cmd--", "ctrl--"), SmallerThumbnails, None),
@@ -213,6 +219,7 @@ impl Workspace {
             .map(|mode| item(mode.title(), B::Mode(mode)))
             .collect();
         view.extend([
+            item("Full Screen Gallery", FullScreenGallery),
             sep(),
             submenu(Menu::new("Sort By").items(sorts)),
             item("Larger Thumbnails", LargerThumbnails),
@@ -314,14 +321,24 @@ impl Workspace {
     }
 
     pub(super) fn menu_actions(&self, root: Stateful<Div>, cx: &Cx) -> Stateful<Div> {
-        let root = root.on_action(|action: &WindowCommand, w, cx| match action {
-            WindowCommand::Minimize => w.minimize_window(),
-            WindowCommand::Zoom => w.zoom_window(),
-            WindowCommand::FullScreen => w.toggle_fullscreen(),
-            WindowCommand::Hide => cx.hide(),
-            WindowCommand::HideOthers => cx.hide_other_apps(),
-            WindowCommand::ShowAll => cx.unhide_other_apps(),
-        });
+        let root = root.on_action(
+            cx.listener(|s, action: &WindowCommand, w, cx| match action {
+                WindowCommand::Minimize => w.minimize_window(),
+                WindowCommand::Zoom => w.zoom_window(),
+                WindowCommand::FullScreen if s.presentation.is_some() => {
+                    s.toggle_presentation(w, cx)
+                }
+                WindowCommand::FullScreen => w.toggle_fullscreen(),
+                WindowCommand::Hide => cx.hide(),
+                WindowCommand::HideOthers => cx.hide_other_apps(),
+                WindowCommand::ShowAll => cx.unhide_other_apps(),
+            }),
+        );
+        if self.presentation.is_some() {
+            return root.on_action(cx.listener(|s, _: &FullScreenGallery, w, cx| {
+                s.toggle_presentation(w, cx);
+            }));
+        }
         // Keep the command list available when opening Actions from More or Help.
         // The palette dismisses itself and refocuses the browser before dispatch.
         if !matches!(
@@ -373,6 +390,7 @@ impl Workspace {
         if self.query.is_none() && !self.results.is_empty() {
             root = root
                 .on_action(bound::<input::SelectEverything>(Cmd::SelectAll, cx))
+                .on_action(bound::<FullScreenGallery>(Cmd::FullScreenGallery, cx))
                 .on_action(bound::<ExportResults>(Cmd::Export, cx));
             let n = self.selection_count();
             if n > 0 {

@@ -12,6 +12,7 @@ mod documents;
 mod movie;
 mod photo;
 mod preview;
+pub use photo::decode_original;
 pub use preview::{Miniature, decode_preview};
 #[cfg(test)]
 mod tests;

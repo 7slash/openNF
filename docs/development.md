@@ -33,6 +33,8 @@ OPENNF_DATA_DIR="$work/library" OPENNF_TEST_FOLDER="$work/Example" \
 OPENNF_RENDER="$work/result.png" cargo run --locked --features visual-test
 ```
 
+For an image-only frame, point `OPENNF_TEST_FOLDER` at a disposable folder containing one photo and set `OPENNF_DIALOG=fullscreen-gallery` alongside `OPENNF_RENDER`. This exercises the presentation layout without putting the native window into fullscreen.
+
 ## Local macOS bundle
 
 With Python 3.8 or newer and an Xcode version that supports [Icon Composer](https://developer.apple.com/documentation/xcode/creating-your-app-icon-using-icon-composer), run the following command.
@@ -122,6 +124,10 @@ Four thumbnail workers prioritize visible images. Up to three workers can decode
 Full thumbnail uploads are limited to 12 images and 2 MiB per frame, with room for a single larger image. A grid can spend unused capacity on its next row. While a decode or upload is pending, all views can reuse a recently painted size or draw a tiny version of the saved preview directly from the index. Its SQLite blob contains the preview width and height as two little-endian 16-bit integers, followed by up to 12 × 12 BGRA pixels. Only visible fallback images need textures. Files without usable previews retain their file type icons.
 
 Scan workers create these small images alongside the saved previews. The first snapshot of an older catalog builds missing ones from the local thumbnail directory on background threads and saves them in batches of 512. The original drive can stay offline. Catalog scans run at low priority, and the previous snapshot stays browsable while the new one loads.
+
+The [selected photo](../src/app/photo.rs) is separate from the thumbnail cache. Gallery, Full Screen Gallery, Columns and the inspector share one image. Once a saved preview has decoded or failed, a background worker checks the original with `Library::checked_path`. A selection without a saved preview can start immediately. A new selection, disconnect or snapshot invalidates pending work and releases the old texture. Two concurrent reads allow a new selection to load while a previous source is slow.
+
+On macOS, ImageIO [decodes the primary image](https://developer.apple.com/documentation/imageio/kcgimagesourcecreatethumbnailfromimagealways) and [applies its orientation](https://developer.apple.com/documentation/imageio/kcgimagesourcecreatethumbnailwithtransform). The portable reader [applies orientation](https://docs.rs/image/0.25.10/image/enum.DynamicImage.html#method.apply_orientation) before conversion to BGRA. The display buffer is capped at 16,384 pixels per side and 256 MiB. The catalog preview preset applies only to saved previews.
 
 ### Offscreen benchmark
 
