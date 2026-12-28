@@ -103,7 +103,11 @@ impl Workspace {
     fn toolbar(&self, sidebar_width: f32, client: bool, window: &Window, cx: &Cx) -> Div {
         let is_mac = cfg!(target_os = "macos");
         let drag_area = || {
-            row().h_full().when(is_mac || client, |e| {
+            let area = row().h_full();
+            if cfg!(windows) {
+                return area.window_control_area(WindowControlArea::Drag);
+            }
+            area.when(is_mac || client, |e| {
                 e.on_mouse_down(MouseButton::Left, |event, window, _| {
                     if event.click_count == 2 {
                         window.zoom_window();
@@ -219,20 +223,28 @@ impl Workspace {
                 bar.child(rule())
                     .child(
                         icon_btn("minimize", "minus", "Minimize", false)
+                            .when(cfg!(windows), |e| {
+                                e.window_control_area(WindowControlArea::Min)
+                            })
                             .on_click(|_, w, _| w.minimize_window()),
                     )
                     .child(
                         icon_btn("maximize", "maximize", "Maximize or restore", false)
+                            .when(cfg!(windows), |e| {
+                                e.window_control_area(WindowControlArea::Max)
+                            })
                             .on_click(|_, w, _| w.zoom_window()),
                     )
                     .child(
-                        icon_btn("close", "close", "Close window", false).on_click(cx.listener(
-                            |s, _, w, cx| {
+                        icon_btn("close", "close", "Close window", false)
+                            .when(cfg!(windows), |e| {
+                                e.window_control_area(WindowControlArea::Close)
+                            })
+                            .on_click(cx.listener(|s, _, w, cx| {
                                 if s.ready_to_close(cx) {
                                     w.remove_window()
                                 }
-                            },
-                        )),
+                            })),
                     )
             })
     }
@@ -799,8 +811,10 @@ impl Render for Workspace {
                 .child(self.photo_preview(self.current().unwrap(), None));
         }
         let width = f32::from(w.viewport_size().width);
-        let client = cfg!(target_os = "linux")
+        let client_resize = cfg!(target_os = "linux")
             && matches!(w.window_decorations(), Decorations::Client { .. });
+        // Windows retains native edge resizing with a transparent title bar.
+        let client = cfg!(windows) || client_resize;
         let right = self.inspector && self.current().is_some();
         let inspector_width = if right { RIGHT } else { 0. };
         // Reserve the browser's minimum layout and room for the toolbar controls.
@@ -866,7 +880,7 @@ impl Render for Workspace {
                         .bottom(px(FOOTER_HEIGHT)),
                 )
             })
-            .when(client, |e| e.children(resize_areas()))
+            .when(client_resize, |e| e.children(resize_areas()))
             .when(
                 self.overview.is_some() && matches!(self.dialog, Some(Dialog::Navigation(..))),
                 |v| v.child(self.overlay(Dialog::Overview, width, 94., cx)),

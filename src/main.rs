@@ -74,7 +74,7 @@ fn main() -> anyhow::Result<()> {
                     window_decorations: Some(WindowDecorations::Server),
                     titlebar: Some(TitlebarOptions {
                         title: Some("openNF".into()),
-                        appears_transparent: cfg!(target_os = "macos"),
+                        appears_transparent: cfg!(any(target_os = "macos", windows)),
                         traffic_light_position: Some(point(px(17.), px(19.))),
                     }),
                     // Let the display link pace interactive scrolling, even when the

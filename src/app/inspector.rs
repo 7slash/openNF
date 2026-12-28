@@ -159,11 +159,6 @@ impl Workspace {
                         icon_btn("copy-details", "copy", "Copy details", false)
                             .size(px(25.))
                             .on_click(click(Cmd::CopyAs(selection::CopyFormat::Details), cx)),
-                    )
-                    .child(
-                        icon_btn("hide-info", "close", "Hide inspector", false)
-                            .size(px(25.))
-                            .on_click(click(Cmd::Inspector, cx)),
                     ),
             )
     }
