@@ -175,7 +175,6 @@ struct State {
     frame_pending: bool,
     active: Option<Animation>,
     gesture: Option<Gesture>,
-    chooser: UniformListScrollHandle,
     secondary: (i64, UniformListScrollHandle),
     inspector: (i64, ScrollHandle),
 }
@@ -219,17 +218,24 @@ impl Motion {
         self.list(Pane::Sidebar, list, scroll)
     }
 
-    pub(super) fn secondary(&self, list: UniformList, id: i64) -> AnyElement {
+    pub(super) fn secondary(&self, list: UniformList, id: i64, cx: &super::Cx) -> AnyElement {
         let mut state = self.0.borrow_mut();
         if state.secondary.0 != id {
             state.secondary = (id, UniformListScrollHandle::new());
         }
-        self.list(Pane::Secondary(id), list, &state.secondary.1)
+        let handle = &state.secondary.1;
+        let list =
+            list.with_decoration(super::scrollbar::Bar::new(cx, handle, "children-scrollbar"));
+        self.list(Pane::Secondary(id), list, handle)
     }
 
-    pub(super) fn chooser(&self, list: UniformList) -> AnyElement {
+    pub(super) fn chooser(
+        &self,
+        list: UniformList,
+        scroll: &UniformListScrollHandle,
+    ) -> AnyElement {
         // The folder column under this overlay keeps its own scroll position.
-        self.list(Pane::Chooser, list, &self.0.borrow().chooser)
+        self.list(Pane::Chooser, list, scroll)
     }
 
     fn list(&self, pane: Pane, list: UniformList, scroll: &UniformListScrollHandle) -> AnyElement {

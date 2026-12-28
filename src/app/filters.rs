@@ -52,8 +52,17 @@ const SOURCE: &[Preset] = &[
 const FLAGS: &[Preset] = &[
     preset("is:favorite", "Favorites"),
     preset("is:untagged", "Untagged"),
+    preset("is:note", "With notes"),
+];
+const PREVIEWS: &[Preset] = &[
+    preset("is:preview", "Has preview"),
+    preset("is:unpreviewed", "No preview"),
+    preset("is:unfiled", "Unfiled"),
+];
+const COPIES: &[Preset] = &[
     preset("is:duplicate", "Possible copies"),
     preset("is:verified", "Verified copies"),
+    preset("is:unmatched", "No SHA match"),
 ];
 const SUBFOLDERS: Preset = preset("", "Subfolders");
 
@@ -62,23 +71,26 @@ impl Preset {
         if !term.contains(':') || term.starts_with('-') {
             return None;
         }
-        [TYPES, RATING, MODIFIED, SIZE, SOURCE, FLAGS]
-            .into_iter()
-            .flatten()
-            .find(|p| {
-                term.eq_ignore_ascii_case(p.term)
-                    || (p.term.starts_with("kind:")
-                        && term
-                            .trim_end_matches(['s', 'S'])
-                            .eq_ignore_ascii_case(p.term))
-            })
-            .copied()
+        [
+            TYPES, RATING, MODIFIED, SIZE, SOURCE, FLAGS, PREVIEWS, COPIES,
+        ]
+        .into_iter()
+        .flatten()
+        .find(|p| {
+            term.eq_ignore_ascii_case(p.term)
+                || (p.term.starts_with("kind:")
+                    && term
+                        .trim_end_matches(['s', 'S'])
+                        .eq_ignore_ascii_case(p.term))
+        })
+        .copied()
     }
 
     fn group(self) -> &'static str {
         match self.term {
             "is:online" | "is:offline" => "availability",
-            "is:duplicate" | "is:verified" => "duplicates",
+            "is:duplicate" | "is:verified" | "is:unmatched" => "duplicates",
+            "is:preview" | "is:unpreviewed" => "previews",
             term if term.starts_with("is:") => term,
             term => term.split_once(':').map_or(term, |(group, _)| group),
         }
@@ -95,6 +107,9 @@ impl Preset {
         match self.term {
             "is:favorite" => Some(("loved", RED)),
             "is:untagged" => Some(("tag", ACCENT)),
+            "is:note" => Some(("edit", ACCENT)),
+            "is:unfiled" => Some(("collection", SOFT)),
+            "is:preview" => Some(("image", SOFT)),
             "is:duplicate" => Some(("copy", SOFT)),
             "is:verified" => Some(("check", GOOD)),
             "is:archived" => Some(("archive", GOLD)),
@@ -212,8 +227,10 @@ fn choices(title: &'static str, options: &[Preset], current: &[Preset], cx: &Cx)
         let on = current.contains(&p);
         let cell = row()
             .id(p.term)
+            .role(Role::CheckBox).aria_label(p.label).aria_toggled(on.into())
+            .tab_index(0).focus_visible(|s|s.border_color(rgb(ACCENT)))
             .debug_selector(|| format!("filter-{}", p.term))
-            .h(px(27.))
+            .h(px(26.))
             .flex_1()
             .min_w_0()
             .gap(px(if title == "Rating" { 3. } else { 5. }))
@@ -231,6 +248,8 @@ fn choices(title: &'static str, options: &[Preset], current: &[Preset], cx: &Cx)
             })
             .when(p.term == "is:online", |e| e.child(dot(GOOD)))
             .when(p.term == "is:offline", |e| e.child(dot(FAINT)))
+            .when(p.term == "is:unmatched", |e| e.tooltip(|_,cx| cx.new(|_|Tip("Files with a recorded SHA-256 and no matching checksum in this library.".into())).into()))
+            .when(p.term == "is:unpreviewed", |e| e.tooltip(|_,cx| cx.new(|_|Tip("Files without a saved preview, including unsupported types.".into())).into()))
             .child(label(p.label, 11.7, if on { 0xf0f5ff } else { TEXT }))
             .on_click(toggle(Some(p), cx));
         strip = strip.child(cell);
@@ -256,8 +275,10 @@ impl Workspace {
             .child(glyph("filter", 17., ACCENT))
             .child(bold("Filters", 15., TEXT))
             .child(
-                button("metadata-filter", "Metadata…", "plus", false)
+                button("metadata-filter", "Search rule…", "plus", false)
                     .h(px(25.))
+                    .tab_index(0)
+                    .focus_visible(|s| s.border_color(rgb(ACCENT)))
                     .debug_selector(|| "metadata-filter".into())
                     .on_click(click(Cmd::Metadata, cx)),
             )
@@ -265,6 +286,8 @@ impl Workspace {
             .child(
                 row()
                     .id("filter-reset")
+                    .role(Role::Button)
+                    .aria_label("Clear filters")
                     .debug_selector(|| "filter-reset".into())
                     .h(px(25.))
                     .child(label(
@@ -273,15 +296,17 @@ impl Workspace {
                         if current.is_empty() { FAINT } else { ACCENT },
                     ))
                     .when(!current.is_empty(), |e| {
-                        e.cursor_pointer()
+                        e.tab_index(0)
+                            .focus_visible(|s| s.bg(rgb(ACTIVE)))
+                            .cursor_pointer()
                             .hover(|s| s.opacity(0.8))
                             .on_click(toggle(None, cx))
                     }),
             );
         let mut panel = col()
             .w(px(398.))
-            .p(px(14.))
-            .gap(px(9.))
+            .p(px(12.))
+            .gap(px(6.))
             .bg(rgb(0x292b32))
             .border_1()
             .border_color(rgb(0x474a55))
@@ -303,8 +328,9 @@ impl Workspace {
             ("Modified", MODIFIED),
             ("Size", SIZE),
             ("Source", SOURCE),
-            ("", &FLAGS[..2]),
-            ("", &FLAGS[2..]),
+            ("", FLAGS),
+            ("", PREVIEWS),
+            ("", COPIES),
         ] {
             panel = panel.child(choices(title, options, &current, cx));
         }
@@ -318,6 +344,11 @@ impl Workspace {
                 e.child(
                     row()
                         .id("filter-subfolders")
+                        .role(Role::CheckBox)
+                        .aria_label("Include subfolders")
+                        .aria_toggled(self.loc.recursive.into())
+                        .tab_index(0)
+                        .focus_visible(|s| s.bg(rgb(ACTIVE)))
                         .cursor_pointer()
                         .gap(px(6.))
                         .h(px(26.))
@@ -343,6 +374,8 @@ impl Workspace {
             .child(label(matches, 11.5, SOFT))
             .child(
                 button("filters-done", "Done", "", true)
+                    .tab_index(0)
+                    .focus_visible(|s| s.border_color(rgb(ACCENT)))
                     .debug_selector(|| "filters-done".into())
                     .on_click(click(Cmd::Dismiss, cx)),
             );
@@ -434,7 +467,7 @@ impl Workspace {
 mod tests {
     #[cfg(all(feature = "visual-test", debug_assertions))]
     use super::{Cmd, Dialog, Modifiers, px, size};
-    use super::{FLAGS, Location, RATING, SOURCE, Scope, TYPES, active, change};
+    use super::{FLAGS, Location, Preset, RATING, SOURCE, Scope, TYPES, active, change};
 
     #[test]
     fn filters_apply_to_all_alternatives_and_leave_inner_presets_alone() {
@@ -443,13 +476,13 @@ mod tests {
             ..Default::default()
         };
         assert!(active(&original).is_empty());
-        let filtered = change(&original, Some(FLAGS[2]));
+        let filtered = change(&original, Preset::parse("is:duplicate"));
         assert_eq!(
             filtered.search,
             format!("({}) is:duplicate", original.search)
         );
-        let verified = change(&filtered, Some(FLAGS[3]));
-        assert_eq!(active(&verified), [FLAGS[3]]);
+        let verified = change(&filtered, Preset::parse("is:verified"));
+        assert_eq!(active(&verified), [Preset::parse("is:verified").unwrap()]);
         assert_eq!(change(&verified, None), original);
         let grouped = Location {
             search: "(kind:image OR kind:video) (after:7d OR is:favorite)".into(),

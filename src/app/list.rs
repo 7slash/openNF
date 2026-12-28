@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct List {
     pub expanded: Arc<HashSet<i64>>,
     pub choosing: bool,
+    pub multi_catalog: bool,
     fields: Option<Vec<Sort>>,
     widths: [Option<u16>; Sort::ALL.len()],
     resize: Option<Resize>,
@@ -41,6 +42,14 @@ const DEFAULT_FIELDS: [Sort; 5] = [
     Sort::Rating,
     Sort::Created,
 ];
+const CROSS_CATALOG_FIELDS: [Sort; 6] = [
+    Sort::Catalog,
+    Sort::Size,
+    Sort::Modified,
+    Sort::Kind,
+    Sort::Rating,
+    Sort::Created,
+];
 
 impl List {
     pub fn load(prefs: &Settings) -> Self {
@@ -72,11 +81,18 @@ impl List {
     }
 
     fn fields(&self) -> &[Sort] {
-        self.fields.as_deref().unwrap_or(&DEFAULT_FIELDS)
+        self.fields.as_deref().unwrap_or(if self.multi_catalog {
+            &CROSS_CATALOG_FIELDS
+        } else {
+            &DEFAULT_FIELDS
+        })
     }
 
     fn toggle(&mut self, field: Sort) {
-        let fields = self.fields.get_or_insert_with(|| DEFAULT_FIELDS.to_vec());
+        if self.fields.is_none() {
+            self.fields = Some(self.fields().to_vec());
+        }
+        let fields = self.fields.as_mut().unwrap();
         if let Some(i) = fields.iter().position(|&f| f == field) {
             fields.remove(i);
         } else {
@@ -488,6 +504,25 @@ mod tests {
     #[cfg(all(feature = "visual-test", debug_assertions))]
     use super::{Cmd, Mode, Modifiers, MouseButton, Path, point, px};
     use super::{List, Sort};
+
+    #[test]
+    fn catalog_is_prominent_across_drives_until_columns_are_customized() {
+        let mut list = List {
+            multi_catalog: true,
+            ..List::default()
+        };
+        assert_eq!(
+            list.headers(390.),
+            [(Sort::Name, 0.), (Sort::Catalog, 132.)]
+        );
+        list.toggle(Sort::Catalog);
+        assert!(!list.fields().contains(&Sort::Catalog));
+        list.multi_catalog = false;
+        list.toggle(Sort::Path);
+        list.multi_catalog = true;
+        assert_eq!(list.fields()[0], Sort::Path);
+        assert!(!list.fields().contains(&Sort::Catalog));
+    }
 
     #[test]
     fn narrow_lists_prioritize_the_last_added_column_without_hiding_names() {

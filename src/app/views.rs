@@ -1,7 +1,7 @@
 use super::*;
 use opennf::browser::finder_label;
 
-fn label_color(color: u8) -> u32 {
+pub(super) fn label_color(color: u8) -> u32 {
     match color {
         1 => 0x9f9fa4,
         2 => 0x65cd63,
@@ -50,23 +50,6 @@ fn stars(rating: u8) -> Div {
         .gap(px(1.))
         .children((1..=rating).map(|_| glyph("rated", 11., GOLD)))
 }
-fn meta(key: impl Into<SharedString>, value: impl Into<SharedString>) -> Div {
-    let value = value.into();
-    row()
-        .w_full()
-        .items_start()
-        .gap(px(8.))
-        .py(px(3.))
-        .child(label(key, 12., FAINT).w(px(78.)).flex_none())
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(12.))
-                .text_color(rgb(0xd4d6df))
-                .child(value),
-        )
-}
 const LIST_ICON: f32 = 23.;
 const COLUMN_ICON: f32 = 20.;
 fn detail_width(compact: bool) -> f32 {
@@ -76,7 +59,7 @@ fn detail_width(compact: bool) -> f32 {
 // GPUI also invokes the row builder to measure item 0. The decoration gets
 // only the actual viewport, including any deferred keyboard jumps.
 struct BrowserDecoration {
-    workspace: WeakEntity<Workspace>,
+    bar: scrollbar::Bar,
     edge: Pixels,
 }
 
@@ -91,19 +74,12 @@ impl UniformListDecoration for BrowserDecoration {
         w: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        let _ = self.workspace.update(cx, |s, cx| {
+        let _ = self.bar.workspace.update(cx, |s, cx| {
             let visible = range.start * s.columns..range.end * s.columns;
             s.prepare_previews(visible, offset.y, self.edge, w, cx);
         });
-        scrollbar::Bar(self.workspace.clone()).compute(
-            range,
-            bounds,
-            offset,
-            item_height,
-            count,
-            w,
-            cx,
-        )
+        self.bar
+            .compute(range, bounds, offset, item_height, count, w, cx)
     }
 }
 
@@ -260,7 +236,7 @@ impl Workspace {
                                 11.5,
                                 FAINT,
                             )
-                            .text_ellipsis_start(),
+                            .text_ellipsis_middle(),
                         ),
                 )
                 .child(stars(item.rating))
@@ -308,14 +284,24 @@ impl Workspace {
                     )),
                     Sort::Rating => field.child(stars(item.rating)),
                     Sort::Extension => field.child(label(ext(item).into_owned(), 12., SOFT)),
-                    Sort::Catalog => field.child(label(
-                        self.index
-                            .source(item.catalog_id)
-                            .map(|c| c.name.clone())
-                            .unwrap_or_default(),
-                        12.,
-                        SOFT,
-                    )),
+                    Sort::Catalog => field
+                        .child(dot(if self.index.online.contains(&item.catalog_id) {
+                            GOOD
+                        } else {
+                            FAINT
+                        }))
+                        .child(
+                            label(
+                                self.index
+                                    .source(item.catalog_id)
+                                    .map(|c| c.name.clone())
+                                    .unwrap_or_default(),
+                                12.,
+                                SOFT,
+                            )
+                            .flex_1()
+                            .text_ellipsis_middle(),
+                        ),
                     Sort::Tags => field.child(label(item.tags.clone(), 12., SOFT)),
                     Sort::Label => field.when(item.finder_color != 0, |e| {
                         e.child(dot(label_color(item.finder_color))).child(label(
@@ -353,7 +339,7 @@ impl Workspace {
                             .id(("col", pos))
                             .px(px(10.))
                             .gap(px(7.))
-                            .h(px(32.))
+                            .h(px(if s.list.multi_catalog { 45. } else { 32. }))
                             .cursor_pointer()
                             .w_full()
                             .when(selected, |e| e.bg(rgb(ACTIVE)))
@@ -365,10 +351,40 @@ impl Workspace {
                                     .child(s.preview(item, 16.)),
                             )
                             .child(
-                                label(name(item).into_owned(), 12.5, TEXT)
+                                col()
                                     .flex_1()
-                                    .text_ellipsis_middle(),
+                                    .min_w_0()
+                                    .child(
+                                        label(name(item).into_owned(), 12.5, TEXT)
+                                            .text_ellipsis_middle(),
+                                    )
+                                    .when(s.list.multi_catalog, |e| {
+                                        let catalog = s.index.source(item.catalog_id);
+                                        e.child(
+                                            row()
+                                                .gap(px(5.))
+                                                .child(dot(
+                                                    if s.index.online.contains(&item.catalog_id) {
+                                                        GOOD
+                                                    } else {
+                                                        FAINT
+                                                    },
+                                                ))
+                                                .child(
+                                                    label(
+                                                        catalog
+                                                            .map(|c| c.name.clone())
+                                                            .unwrap_or_default(),
+                                                        11.,
+                                                        SOFT,
+                                                    )
+                                                    .flex_1()
+                                                    .text_ellipsis_middle(),
+                                                ),
+                                        )
+                                    }),
                             )
+                            .when(item.archived, |e| e.child(glyph("archive", 12., GOLD)))
                             .when(s.index.container(item), |e| {
                                 e.child(glyph("next", 12., SOFT))
                             })
@@ -378,7 +394,7 @@ impl Workspace {
             }),
         )
         .with_decoration(BrowserDecoration {
-            workspace: cx.weak_entity(),
+            bar: scrollbar::Bar::new(cx, &self.scroll, "scrollbar"),
             edge: px(COLUMN_ICON),
         })
         .h_full()
@@ -415,8 +431,15 @@ impl Workspace {
                                 let idx = children[n];
                                 let i = &s.index.items[idx];
                                 let scope = folder.clone();
+                                let tip = s.item_tip(i);
                                 row()
-                                    .id(("sub", n))
+                                    .id(("sub", i.id as usize))
+                                    .debug_selector(move || format!("child-{n}"))
+                                    .tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        context::popup(context::Target::Child(idx, i.id), cx),
+                                    )
                                     .px(px(10.))
                                     .gap(px(7.))
                                     .h(px(32.))
@@ -434,19 +457,17 @@ impl Workspace {
                                             .flex_1()
                                             .text_ellipsis_middle(),
                                     )
+                                    .when(i.archived, |e| e.child(glyph("archive", 12., GOLD)))
                                     .when(s.index.container(i), |e| {
                                         e.child(glyph("next", 12., SOFT))
                                     })
-                                    .on_click(cx.listener(move |s, _, w, cx| {
-                                        s.pending_child = Some(s.index.items[idx].id);
-                                        s.command(Cmd::Scope(scope.clone()), w, cx);
-                                    }))
+                                    .on_click(click(Cmd::ShowInFolder(i.id, scope), cx))
                             })
                             .collect::<Vec<_>>()
                     }),
                 )
                 .size_full();
-                self.motion.secondary(list, item.id)
+                self.motion.secondary(list, item.id, cx)
             }
         } else {
             col()
@@ -587,6 +608,7 @@ impl Workspace {
                     .child(
                         div()
                             .id("gallery-preview")
+                            .on_mouse_down(MouseButton::Right, context::current(cx))
                             .debug_selector(|| "gallery-preview".into())
                             .flex_1()
                             .min_w_0()
@@ -695,7 +717,7 @@ impl Workspace {
                 .min_h_0()
                 .w_full()
                 .with_decoration(BrowserDecoration {
-                    workspace: cx.weak_entity(),
+                    bar: scrollbar::Bar::new(cx, &self.scroll, "scrollbar"),
                     // Tile padding (4) and preview inset (2) on each side.
                     edge: px(tile_width - 12.),
                 });
@@ -729,7 +751,7 @@ impl Workspace {
                 .min_h_0()
                 .w_full()
                 .with_decoration(BrowserDecoration {
-                    workspace: cx.weak_entity(),
+                    bar: scrollbar::Bar::new(cx, &self.scroll, "scrollbar"),
                     edge: px(if detail {
                         detail_width(self.compact)
                     } else {
@@ -741,474 +763,6 @@ impl Workspace {
             }
         }
     }
-
-    fn selection_panel(&self, cx: &Cx) -> Div {
-        let mut ratings = row().gap(px(3.));
-        for i in 1..=5u8 {
-            ratings = ratings.child(
-                icon_btn(
-                    ("batch-rate", i as usize),
-                    "star",
-                    format!("Rate selection {i}"),
-                    false,
-                )
-                .on_click(click(Cmd::Rate(i), cx)),
-            );
-        }
-        // Keep this preview independent of selection size, including Select All.
-        let count = self.selection_count();
-        let mut positions: Vec<_> = self
-            .selection
-            .as_ref()
-            .unwrap()
-            .positions()
-            .take(4)
-            .collect();
-        positions.sort_unstable();
-        let thumb = |pos: usize| {
-            let item = &self.index.items[self.results[pos]];
-            div()
-                .rounded(px(5.))
-                .when(item.kind != Kind::Folder, |e| e.bg(rgb(0x15161a)))
-                .flex_1()
-                .h_full()
-                .min_w_0()
-                .overflow_hidden()
-                .child(self.preview(item, 27.))
-        };
-        let mut thumbs = col().gap(px(4.)).w_full().flex_none();
-        for pair in positions.chunks(2) {
-            let mut cells = row()
-                .h(px(77.))
-                .gap(px(4.))
-                .w_full()
-                .children(pair.iter().copied().map(thumb));
-            if pair.len() == 1 {
-                cells = cells.child(div().flex_1());
-            }
-            thumbs = thumbs.child(cells);
-        }
-        let description = if count > 4 {
-            format!("Showing 4 of {count} selected items")
-        } else {
-            "Apply to the entire selection".into()
-        };
-        let mut body = col()
-            .id("many-items")
-            .overflow_y_scroll()
-            .flex_1()
-            .min_h_0()
-            .p(px(15.))
-            .gap(px(14.))
-            .child(thumbs)
-            .child(bold(
-                format!("{} items selected", self.selection_count()),
-                16.,
-                TEXT,
-            ))
-            .child(label(description, 12., SOFT))
-            .child(
-                ratings.child(
-                    icon_btn("batch-clear", "close", "Clear ratings", false)
-                        .on_click(click(Cmd::Rate(0), cx)),
-                ),
-            )
-            .child(line());
-        for (id, title, icon, cmd) in [
-            (
-                "batch-organize",
-                "Add to Collection…",
-                "collection",
-                Cmd::Organize,
-            ),
-            ("batch-edit", "Edit Tags…", "tag", Cmd::Edit),
-            ("batch-fav", "Toggle Favorites", "heart", Cmd::Favorite),
-            ("batch-copy", "Copy Paths", "copy", Cmd::Copy),
-            (
-                "batch-export",
-                "Export Selection…",
-                "export",
-                Cmd::ExportSelection,
-            ),
-        ] {
-            body = body.child(
-                button(id, title, icon, false)
-                    .flex_none()
-                    .w_full()
-                    .justify_start()
-                    .on_click(click(cmd, cx)),
-            );
-        }
-        if let Scope::Collection(id) = self.loc.scope {
-            body = body.child(
-                button("remove-members", "Remove from Collection", "minus", false)
-                    .flex_none()
-                    .w_full()
-                    .justify_start()
-                    .on_click(click(Cmd::Membership(id, false), cx)),
-            );
-        }
-        col()
-            .flex_none()
-            .w(px(RIGHT))
-            .h_full()
-            .bg(rgb(PANEL))
-            .border_l_1()
-            .border_color(rgb(0x111216))
-            .child(
-                row()
-                    .h(px(49.))
-                    .px(px(15.))
-                    .flex_none()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(rgb(LINE))
-                    .child(bold("Selection", 13., TEXT))
-                    .child(
-                        icon_btn("hide-info", "close", "Hide inspector", false)
-                            .size(px(23.))
-                            .on_click(click(Cmd::Inspector, cx)),
-                    ),
-            )
-            .child(self.motion.inspector(body, -1))
-            .child(
-                row().p(px(12.)).child(
-                    button("collapse-selection", "Keep Current Item", "minus", false)
-                        .flex_1()
-                        .on_click(click(Cmd::ClearSelection, cx)),
-                ),
-            )
-    }
-
-    pub(super) fn inspector(&self, cx: &Cx) -> Div {
-        if self.selection_count() > 1 {
-            return self.selection_panel(cx);
-        }
-        let item = self.current().unwrap();
-        let source = self.index.source(item.catalog_id).unwrap();
-        let online = self.index.online.contains(&source.id);
-        let folder = self.index.container(item);
-        let mut ratings = row().gap(px(2.));
-        for n in 1..=5u8 {
-            ratings = ratings.child(
-                row()
-                    .id(("rating", n as usize))
-                    .size(px(21.))
-                    .rounded(px(4.))
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|e| e.bg(rgb(0x424450)))
-                    .child(if n <= item.rating {
-                        glyph("rated", 16., GOLD)
-                    } else {
-                        glyph("star", 16., FAINT)
-                    })
-                    .on_click(click(Cmd::Rate(if n == item.rating { 0 } else { n }), cx)),
-            );
-        }
-        let mut content = col()
-            .id(("item-info", item.id as usize))
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(15.))
-            .py(px(14.))
-            .gap(px(11.));
-        if self.mode != Mode::Gallery {
-            content = content.child(
-                div()
-                    .id("preview")
-                    .flex_none()
-                    .w_full()
-                    .h(px(160.))
-                    .when(item.kind != Kind::Folder, |e| e.bg(rgb(0x15161a)))
-                    .rounded(px(6.))
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .child(self.photo_preview(item, Some(48.)))
-                    .on_click(click(Cmd::Mode(Mode::Gallery), cx)),
-            );
-        }
-        content = content
-            .child(
-                bold(name(item).into_owned(), 14., TEXT)
-                    .flex_none()
-                    .text_ellipsis_middle(),
-            )
-            .child(
-                row().justify_between().flex_none().child(ratings).child(
-                    row()
-                        .id("favorite")
-                        .cursor_pointer()
-                        .rounded(px(5.))
-                        .size(px(26.))
-                        .justify_center()
-                        .hover(|e| e.bg(rgb(LINE)))
-                        .child(if item.favorite {
-                            glyph("loved", 17., RED)
-                        } else {
-                            glyph("heart", 17., SOFT)
-                        })
-                        .on_click(click(Cmd::Favorite, cx)),
-                ),
-            )
-            .child(line());
-        let mut general = col()
-            .flex_none()
-            .gap(px(2.))
-            .child(bold("File information", 12.5, TEXT).mb(px(3.)))
-            .child(meta(
-                "Kind",
-                if !ext(item).is_empty() && item.kind != Kind::Folder {
-                    format!("{}  ·  {}", item.kind.label(), ext(item).to_uppercase())
-                } else {
-                    item.kind.label().to_string()
-                },
-            ))
-            .child(meta(
-                "Size",
-                if item.kind == Kind::Folder {
-                    format!(
-                        "{}  ·  {}",
-                        byte_size(item.size),
-                        item_count(self.index.children(item.catalog_id, &item.path).len())
-                    )
-                } else {
-                    byte_size(item.size)
-                },
-            ))
-            .child(meta("Modified", date(item.modified, true)))
-            .child(meta("Created", date(item.created, true)));
-        if item.archived {
-            general = general.child(meta("Storage", "Inside archive"));
-        }
-        if let Some(hash) = &item.checksum {
-            let checksum = hash.clone();
-            general = general.child(
-                row()
-                    .gap(px(8.))
-                    .child(label("SHA-256", 12., FAINT).w(px(78.)).flex_none())
-                    .child(
-                        label(hash.clone(), 12., SOFT)
-                            .flex_1()
-                            .min_w_0()
-                            .text_ellipsis_middle(),
-                    )
-                    .child(
-                        icon_btn("copy-sha256", "copy", "Copy SHA-256", false)
-                            .debug_selector(|| "copy-sha256".into())
-                            .role(Role::Button)
-                            .aria_label("Copy SHA-256")
-                            .size(px(22.))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(checksum.clone()));
-                                s.flash("SHA-256 copied", cx);
-                            })),
-                    ),
-            );
-            if self.index.verified.contains(&self.results[self.selected]) {
-                general = general.child(
-                    row()
-                        .gap(px(8.))
-                        .child(label("Duplicates", 12., FAINT).w(px(78.)).flex_none())
-                        .child(
-                            label("Show matching files", 12., ACCENT)
-                                .id("show-verified-copies")
-                                .role(Role::Button)
-                                .aria_label("Show files with this SHA-256")
-                                .debug_selector(|| "show-verified-copies".into())
-                                .cursor_pointer()
-                                .on_click(click(Cmd::Search(format!("hash:{hash}")), cx)),
-                        ),
-                );
-            }
-        }
-        if !item.archived
-            && (cfg!(target_os = "macos") || !item.finder_tags.is_empty() || item.finder_color != 0)
-        {
-            let mut finder = row()
-                .gap(px(8.))
-                .child(label("Finder label", 12., FAINT).w(px(78.)).flex_none())
-                .when(item.finder_color != 0, |e| {
-                    e.child(dot(label_color(item.finder_color)))
-                })
-                .child(label(finder_label(item.finder_color), 12., SOFT).flex_1());
-            if cfg!(target_os = "macos") && online {
-                finder = finder.child(
-                    icon_btn("edit-finder", "edit", "Edit Finder tags and color", false)
-                        .role(Role::Button)
-                        .aria_label("Edit Finder tags and color")
-                        .size(px(22.))
-                        .on_click(click(Cmd::FinderTags, cx)),
-                );
-            }
-            general = general.child(finder);
-            if !item.finder_tags.is_empty() {
-                general = general.child(meta("Finder tags", item.finder_tags.clone()));
-            }
-        }
-        for line in item.details.lines() {
-            if let Some((k, v)) = line.split_once(": ") {
-                general = general.child(meta(k.to_string(), v.to_string()));
-            } else {
-                general = general.child(
-                    div()
-                        .text_color(rgb(SOFT))
-                        .text_size(px(12.))
-                        .child(line.to_string()),
-                );
-            }
-        }
-        content = content.child(general).child(line()).child(
-            row()
-                .flex_none()
-                .justify_between()
-                .child(bold("Tags & notes", 12.5, TEXT))
-                .child(
-                    icon_btn("edit", "edit", "Edit tags and note", false)
-                        .debug_selector(|| "edit-annotation".into())
-                        .size(px(22.))
-                        .on_click(click(Cmd::Edit, cx)),
-                ),
-        );
-        if item.tags.is_empty() && item.note.is_empty() {
-            content = content.child(
-                label("Add tags or a note…", 12., FAINT)
-                    .id("empty-note")
-                    .cursor_pointer()
-                    .flex_none()
-                    .hover(|s| s.text_color(rgb(ACCENT)))
-                    .on_click(click(Cmd::Edit, cx)),
-            );
-        } else {
-            if !item.tags.is_empty() {
-                content = content.child(row().flex_wrap().flex_none().gap(px(5.)).children(
-                    tags(&item.tags).enumerate().map(|(n, t)| {
-                        label(t.to_string(), 11.5, ACCENT)
-                            .id(("tag", n))
-                            .max_w_full()
-                            .bg(rgb(ACTIVE))
-                            .rounded(px(4.))
-                            .px(px(6.))
-                            .py(px(3.))
-                            .cursor_pointer()
-                            .on_click(click(Cmd::Scope(Scope::Tag(t.to_string())), cx))
-                    }),
-                ));
-            }
-            if !item.note.is_empty() {
-                content = content.child(
-                    div()
-                        .text_size(px(12.))
-                        .flex_none()
-                        .text_color(rgb(SOFT))
-                        .child(item.note.clone()),
-                );
-            }
-        }
-        content = content.child(
-            row()
-                .id("organize")
-                .debug_selector(|| "organize".into())
-                .gap(px(7.))
-                .py(px(4.))
-                .cursor_pointer()
-                .flex_none()
-                .child(glyph("collection", 15., ACCENT))
-                .child(label("Add to collection…", 12., ACCENT))
-                .on_click(click(Cmd::Organize, cx)),
-        );
-        let path = shell_path(source.root.join(&item.path))
-            .to_string_lossy()
-            .into_owned();
-        content = content
-            .child(line())
-            .child(
-                row()
-                    .gap(px(7.))
-                    .flex_none()
-                    .child(dot(if online { GOOD } else { FAINT }))
-                    .child(bold(source.name.clone(), 12., TEXT).flex_1())
-                    .child(label(
-                        if online { "Online" } else { "Offline" },
-                        11.5,
-                        FAINT,
-                    ))
-                    .child(
-                        icon_btn("copy-path", "copy", "Copy full path", false)
-                            .size(px(22.))
-                            .on_click(click(Cmd::Copy, cx)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w_full()
-                    .text_size(px(12.))
-                    .text_color(rgb(SOFT))
-                    .child(path),
-            );
-        col()
-            .flex_none()
-            .w(px(RIGHT))
-            .h_full()
-            .bg(rgb(PANEL))
-            .border_l_1()
-            .border_color(rgb(0x111216))
-            .child(
-                row()
-                    .h(px(49.))
-                    .flex_none()
-                    .px(px(15.))
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(rgb(LINE))
-                    .child(bold("Inspector", 13., TEXT))
-                    .child(
-                        icon_btn("hide-info", "close", "Hide inspector", false)
-                            .size(px(23.))
-                            .on_click(click(Cmd::Inspector, cx)),
-                    ),
-            )
-            .child(self.motion.inspector(content, item.id))
-            .child(
-                row()
-                    .p(px(13.))
-                    .gap(px(9.))
-                    .flex_none()
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .child(
-                        button("reveal", "Reveal", "folder", false)
-                            .flex_1()
-                            .when(!online || item.archived, |e| {
-                                e.opacity(0.4).cursor_default()
-                            })
-                            .when(online && !item.archived, |e| {
-                                e.on_click(click(Cmd::Reveal, cx))
-                            }),
-                    )
-                    .child(
-                        button(
-                            "open",
-                            if folder { "Browse" } else { "Open" },
-                            if folder { "next" } else { "open" },
-                            false,
-                        )
-                        .flex_1()
-                        .when(!folder && (!online || item.archived), |e| {
-                            e.opacity(0.4).cursor_default()
-                        })
-                        .when(folder || online && !item.archived, |e| {
-                            e.on_click(click(Cmd::Open, cx))
-                        }),
-                    ),
-            )
-    }
-}
-
-fn item_count(n: usize) -> String {
-    format!("{n} item{}", if n == 1 { "" } else { "s" })
 }
 
 #[cfg(all(test, feature = "visual-test", debug_assertions))]

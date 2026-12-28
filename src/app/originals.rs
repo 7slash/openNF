@@ -36,6 +36,19 @@ impl Workspace {
         let thumbnail = item.thumbnail.clone();
         let offline = self.observed_sources.contains(&item.catalog_id)
             && !self.index.online.contains(&item.catalog_id);
+        let drive = self.index.source(item.catalog_id).map(|catalog| {
+            let location = self
+                .prefs
+                .tree
+                .cards
+                .get(&catalog.id)
+                .map(|card| &card.location)
+                .filter(|s| !s.is_empty());
+            location.map_or_else(
+                || catalog.name.clone(),
+                |s| format!("{} · {s}", catalog.name),
+            )
+        });
         let job = cx.background_spawn(async move {
             if preview
                 && offline
@@ -57,7 +70,11 @@ impl Workspace {
                 let (path, cached) = match result {
                     Ok(file) => file,
                     Err(e) => {
-                        s.flash(format!("Original unavailable. {e:#}"), cx);
+                        if offline && let Some(drive) = drive {
+                            s.flash(format!("Reconnect {drive} to use the original."), cx);
+                        } else {
+                            s.flash(format!("Original unavailable. {e:#}"), cx);
+                        }
                         return None;
                     }
                 };

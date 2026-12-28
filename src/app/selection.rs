@@ -1,6 +1,98 @@
 use super::*;
 use std::ops::Range;
 
+#[derive(Clone, Copy)]
+pub(super) enum CopyFormat {
+    Path,
+    RelativePath,
+    Name,
+    Details,
+}
+
+impl CopyFormat {
+    pub(super) fn item(self, index: &Index, item: &Item) -> String {
+        use std::fmt::Write;
+        let Some(source) = index.source(item.catalog_id) else {
+            return String::new();
+        };
+        let path = || {
+            shell_path(source.root.join(&item.path))
+                .display()
+                .to_string()
+        };
+        match self {
+            Self::Name => name(item).into_owned(),
+            Self::Path => path(),
+            Self::RelativePath => item.path.display().to_string(),
+            Self::Details => {
+                let mut text = format!(
+                    "{}\nCatalog: {}\nAvailability: {}\nLast scan: {}\nPath: {}\nKind: {}\nSize: {} bytes\nModified: {}\nCreated: {}",
+                    name(item),
+                    source.name,
+                    if index.online.contains(&source.id) {
+                        "Online"
+                    } else {
+                        "Offline"
+                    },
+                    date(source.scanned, true),
+                    path(),
+                    item.kind.label(),
+                    item.size,
+                    date(item.modified, true),
+                    date(item.created, true)
+                );
+                if item.archived {
+                    text.push_str("\nStorage: Inside archive")
+                }
+                if !item.details.is_empty() {
+                    let _ = write!(text, "\n{}", item.details);
+                }
+                if item.rating > 0 {
+                    let _ = write!(text, "\nRating: {} / 5", item.rating);
+                }
+                if item.favorite {
+                    text.push_str("\nFavorite: Yes")
+                }
+                for (label, value) in [
+                    ("Tags", item.tags.as_str()),
+                    ("Note", &item.note),
+                    ("Finder tags", &item.finder_tags),
+                    ("Finder comment", &item.finder_comment),
+                    ("SHA-256", item.checksum.as_deref().unwrap_or("")),
+                ] {
+                    if !value.is_empty() {
+                        let _ = write!(text, "\n{label}: {value}");
+                    }
+                }
+                text
+            }
+        }
+    }
+
+    fn add_context(text: &mut String, card: Option<&library::Card>, collections: &[&str]) {
+        use std::fmt::Write;
+        if let Some(card) = card.filter(|c| !c.location.is_empty()) {
+            let _ = write!(text, "\nPhysical location: {}", card.location);
+        }
+        if !collections.is_empty() {
+            let _ = write!(text, "\nCollections: {}", collections.join(", "));
+        }
+    }
+
+    fn message(self, count: usize) -> String {
+        match (self, count) {
+            (Self::Details, _) => format!(
+                "Copied details for {count} item{}",
+                if count == 1 { "" } else { "s" }
+            ),
+            (Self::Name, 1) => "Name copied".into(),
+            (Self::Name, _) => format!("Copied {count} names"),
+            (_, 1) => "Path copied".into(),
+            _ => format!("Copied {count} paths"),
+        }
+    }
+}
+
 /// A range with individual toggles. Selecting a million results takes the same
 /// space and time as extending the selection by one row.
 #[derive(Clone)]
@@ -76,7 +168,7 @@ impl Selection {
             toggled.insert(pos);
         }
     }
-    pub(super) fn positions(&self) -> impl Iterator<Item = usize> + '_ {
+    pub(super) fn positions(&self) -> impl Iterator<Item = usize> + Clone + '_ {
         self.range
             .clone()
             .filter(|p| !self.toggled.contains(p))
@@ -100,6 +192,7 @@ impl Selection {
 
 /// Keep a matching index and result order while a worker expands the range.
 /// A refresh during the gesture cannot retarget a row to a different item.
+#[derive(Clone)]
 pub(super) struct DragSelection {
     index: Arc<Index>,
     results: Arc<Vec<usize>>,
@@ -107,6 +200,10 @@ pub(super) struct DragSelection {
 }
 
 impl DragSelection {
+    pub(super) fn rows(&self, index: &Arc<Index>) -> Option<Arc<Vec<usize>>> {
+        Arc::ptr_eq(index, &self.index).then(|| self.selection.rows(&self.results))
+    }
+
     fn available(index: &Index, item: &Item) -> bool {
         !item.archived
             && index.online.contains(&item.catalog_id)
@@ -132,6 +229,21 @@ impl DragSelection {
 }
 
 impl Workspace {
+    pub(super) fn item_tip(&self, item: &Item) -> String {
+        let path = CopyFormat::Path.item(&self.index, item);
+        let drive = self.index.source(item.catalog_id).unwrap();
+        let status = if self.index.online.contains(&item.catalog_id) {
+            "Online"
+        } else {
+            "Offline"
+        };
+        let archive = if item.archived {
+            " · Inside archive"
+        } else {
+            ""
+        };
+        format!("{} · {status}{archive}\n{path}", drive.name)
+    }
     pub(super) fn selection_count(&self) -> usize {
         self.selection
             .as_ref()
@@ -204,13 +316,10 @@ impl Workspace {
         if let Some(ElementId::NamedInteger(_, key)) = &mut element.interactivity().element_id {
             *key = id as u64;
         }
-        let element = if !item.archived
-            && self.index.online.contains(&item.catalog_id)
-            && self.query.is_none()
-        {
+        let element = if self.query.is_none() {
             let workspace = cx.weak_entity();
             let target = workspace.clone();
-            opennf::platform::drag_files(
+            opennf::platform::drag_items(
                 element,
                 move |cx| {
                     let view = workspace.upgrade()?;
@@ -223,15 +332,20 @@ impl Workspace {
                             .collect(),
                         n => format!("{n} items"),
                     };
-                    let lib = s.lib.clone();
-                    Some((label, move |cancel: &AtomicBool| {
-                        let ids = drag.ids(cancel)?;
-                        let paths = lib.checked_drag_paths(&ids, cancel)?;
-                        Ok(paths
-                            .into_iter()
-                            .map(|(path, folder)| (shell_path(path), folder))
-                            .collect())
-                    }))
+                    let verify = DragSelection::available(&s.index, &s.index.items[s.results[pos]])
+                        .then(|| {
+                            let lib = s.lib.clone();
+                            let drag = drag.clone();
+                            move |cancel: &AtomicBool| {
+                                let ids = drag.ids(cancel)?;
+                                let paths = lib.checked_drag_paths(&ids, cancel)?;
+                                Ok(paths
+                                    .into_iter()
+                                    .map(|(path, folder)| (shell_path(path), folder))
+                                    .collect())
+                            }
+                        });
+                    Some((label, drag, verify))
                 },
                 move |message, cx| {
                     let _ = target.update(cx, |s, cx| s.flash(message, cx));
@@ -240,15 +354,36 @@ impl Workspace {
         } else {
             element
         };
+        let owner = cx.weak_entity();
         element
+            .debug_selector(move || format!("item-{pos}"))
+            .tooltip(move |_, cx| {
+                let tip = owner
+                    .upgrade()
+                    .and_then(|s| {
+                        let s = s.read(cx);
+                        let item = &s.index.items[*s.results.get(pos)?];
+                        (item.id == id).then(|| s.item_tip(item))
+                    })
+                    .unwrap_or_default();
+                cx.new(|_| Tip(tip)).into()
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    if s.query.is_some()
+                        || !s
+                            .results
+                            .get(pos)
+                            .is_some_and(|&row| s.index.items[row].id == id)
+                    {
+                        return;
+                    }
                     if !s.is_selected(pos) {
                         s.step(pos);
                     }
                     s.command(Cmd::Show(Dialog::Context(e.position)), w, cx);
-                    cx.stop_propagation();
                 }),
             )
             .on_click(cx.listener(move |s, event, w, cx| s.choose_item(pos, event, w, cx)))
@@ -256,10 +391,7 @@ impl Workspace {
 
     pub(super) fn drag_selection(&self, pos: usize, expected: i64) -> Option<DragSelection> {
         let item = &self.index.items[*self.results.get(pos)?];
-        if self.query.is_some()
-            || item.id != expected
-            || !DragSelection::available(&self.index, item)
-        {
+        if self.query.is_some() || item.id != expected {
             return None;
         }
         let selection = self
@@ -275,58 +407,115 @@ impl Workspace {
         })
     }
 
-    pub(super) fn copy_paths(&mut self, cx: &mut Cx) {
-        if self.selection_count() <= 1 {
-            if let Some(path) = self.current_path() {
-                cx.write_to_clipboard(ClipboardItem::new_string(
-                    shell_path(path).to_string_lossy().into_owned(),
-                ));
-                self.flash("Path copied", cx);
-            }
+    pub(super) fn copy_item_text(&self, format: CopyFormat, item: &Item) -> String {
+        let mut text = format.item(&self.index, item);
+        if matches!(format, CopyFormat::Details) {
+            let collections = self
+                .index
+                .collections
+                .iter()
+                .filter(|c| c.members.contains(&item.id))
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>();
+            CopyFormat::add_context(
+                &mut text,
+                self.prefs.tree.cards.get(&item.catalog_id),
+                &collections,
+            );
+        }
+        text
+    }
+
+    pub(super) fn copy_selection(&mut self, format: CopyFormat, cx: &mut Cx) {
+        let count = self.selection_count();
+        if count == 0 {
             return;
         }
-        let rows = self.selected_rows();
+        if count == 1 {
+            let text = self.copy_item_text(format, self.current().unwrap());
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.flash(format.message(count), cx);
+            return;
+        }
+        let selection = self.selection.clone().unwrap();
+        let results = self.results.clone();
         let index = self.index.clone();
+        let cards = matches!(format, CopyFormat::Details).then(|| self.prefs.tree.cards.clone());
         let job = cx.background_spawn(async move {
-            let mut paths = String::new();
+            let mut text = String::new();
+            let rows = selection.rows(&results);
+            let memberships = cards.as_ref().map(|_| export::memberships(&index, &rows));
             for &idx in rows.iter() {
+                if !text.is_empty() {
+                    text.push_str(if matches!(format, CopyFormat::Details) {
+                        "\n\n"
+                    } else {
+                        "\n"
+                    });
+                }
                 let item = &index.items[idx];
-                if let Some(src) = index.source(item.catalog_id) {
-                    if !paths.is_empty() {
-                        paths.push('\n');
-                    }
-                    paths.push_str(&shell_path(src.root.join(&item.path)).to_string_lossy());
+                text.push_str(&format.item(&index, item));
+                if let (Some(cards), Some(names)) = (&cards, &memberships) {
+                    CopyFormat::add_context(
+                        &mut text,
+                        cards.get(&item.catalog_id),
+                        names.get(&item.id).map_or(&[], Vec::as_slice),
+                    );
                 }
             }
-            (paths, rows.len())
+            text
         });
         cx.spawn(async move |this, cx| {
-            let (paths, n) = job.await;
+            let text = job.await;
             let _ = this.update(cx, |s, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(paths));
-                s.flash(format!("Copied {n} paths"), cx);
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                s.flash(format.message(count), cx);
             });
         })
         .detach();
     }
 
-    pub(super) fn locate(&mut self, cx: &mut Cx) {
-        if let Some(item) = self.current() {
-            let loc = Location {
-                scope: Scope::Folder(
-                    item.catalog_id,
-                    item.path.parent().unwrap_or(Path::new("")).into(),
-                ),
-                ..Default::default()
-            };
-            if self.loc == loc {
+    pub(super) fn locate_archive(&mut self, cx: &mut Cx) {
+        let Some(item) = self.current().filter(|item| item.archived) else {
+            return;
+        };
+        let Some(archive) = self.index.containing_archive(item) else {
+            self.flash("The containing archive is missing from this catalog.", cx);
+            return;
+        };
+        self.show_in_folder(archive.id, parent_folder(archive), cx);
+    }
+
+    pub(super) fn show_in_folder(&mut self, id: i64, scope: Scope, cx: &mut Cx) {
+        let location = Location {
+            scope,
+            ..Default::default()
+        };
+        if location == self.loc {
+            if self.current().is_some_and(|item| item.id == id) {
                 self.ensure_visible();
             } else {
-                self.pending_child = Some(item.id);
-                self.go(loc, cx);
+                self.pending_child = Some(id);
+                self.rebuild(None, cx);
             }
+        } else {
+            self.pending_child = Some(id);
+            self.go(location, cx);
         }
     }
+
+    pub(super) fn locate(&mut self, cx: &mut Cx) {
+        if let Some(item) = self.current() {
+            self.show_in_folder(item.id, parent_folder(item), cx)
+        }
+    }
+}
+
+pub(super) fn parent_folder(item: &Item) -> Scope {
+    Scope::Folder(
+        item.catalog_id,
+        item.path.parent().unwrap_or(Path::new("")).into(),
+    )
 }
 
 #[cfg(test)]

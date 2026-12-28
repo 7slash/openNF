@@ -70,12 +70,15 @@ impl Workspace {
         match scope {
             Scope::VerifiedCopies => "Verified Duplicates".into(),
             Scope::Catalogs(ids) => {
-                if ids.len() == 1 {
-                    self.index
-                        .source(ids[0])
-                        .map_or_else(|| "Missing catalog".into(), |s| s.name.clone())
-                } else {
-                    format!("{} catalogs", ids.len())
+                // Preserve the original saved scope for editing and the
+                // bookmark indicator, but only count live catalogs here.
+                let mut catalogs = ids.iter().filter_map(|&id| self.index.source(id));
+                let Some(first) = catalogs.next() else {
+                    return "Missing catalog".into();
+                };
+                match catalogs.count() {
+                    0 => first.name.clone(),
+                    n => format!("{} catalogs", n + 1),
                 }
             }
             Scope::All => "All Items".into(),
@@ -233,8 +236,16 @@ impl Workspace {
                     )
             })
     }
+    fn stack_browser_controls(&self, width: f32) -> bool {
+        width < 490.
+            && !matches!(
+                self.loc.scope,
+                Scope::All | Scope::Favorites | Scope::Recent | Scope::Kind(_)
+            )
+    }
     fn browser_top(&self, width: f32, cx: &Cx) -> Div {
         let n_filters = self.filter_count();
+        let stacked = self.stack_browser_controls(width);
         let mut title = row().flex_1().min_w_0().gap(px(7.));
         if let Scope::Folder(id, path) = &self.loc.scope
             && !path.as_os_str().is_empty()
@@ -245,6 +256,14 @@ impl Workspace {
             if width > 665.
                 && let Some(s) = self.index.source(*id)
             {
+                let root = Scope::Folder(*id, PathBuf::new());
+                let cmd =
+                    match path.components().next().and_then(|part| {
+                        self.index.container_item(*id, Path::new(part.as_os_str()))
+                    }) {
+                        Some(folder) => Cmd::ShowInFolder(folder.id, root),
+                        None => Cmd::Scope(root),
+                    };
                 title = title
                     .child(
                         label(s.name.clone(), 13., SOFT)
@@ -252,19 +271,60 @@ impl Workspace {
                             .max_w(px(130.))
                             .cursor_pointer()
                             .hover(|e| e.text_color(rgb(ACCENT)))
-                            .on_click(click(Cmd::Scope(Scope::Folder(*id, PathBuf::new())), cx)),
+                            .on_click(click(cmd, cx)),
                     )
                     .child(glyph("next", 12., FAINT));
             }
         }
         let current_title = self.title();
+        let target = match &self.loc.scope {
+            Scope::Folder(id, path) if !path.as_os_str().is_empty() => {
+                Some(context::Target::Breadcrumb(*id, path.clone()))
+            }
+            Scope::Folder(id, _) => Some(context::Target::Catalog(*id)),
+            Scope::Tag(tag) => Some(context::Target::Tag(tag.clone())),
+            Scope::Collection(id) => Some(context::Target::Collection(*id)),
+            _ => None,
+        };
+        let tip = match &self.loc.scope {
+            Scope::Folder(id, path) if let Some(s) = self.index.source(*id) => {
+                shell_path(s.root.join(path)).display().to_string()
+            }
+            _ => current_title.clone(),
+        };
         title = title.child(
-            bold(current_title.clone(), 15., TEXT)
-                .min_w_0()
+            row()
                 .id("scope-title")
-                .tooltip(move |_, cx| cx.new(|_| Tip(current_title.clone())).into()),
+                .debug_selector(|| "scope-title".into())
+                .min_w_0()
+                .gap(px(4.))
+                .tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())
+                .child(
+                    bold(current_title.clone(), 15., TEXT)
+                        .min_w_0()
+                        .text_ellipsis_middle(),
+                )
+                .when_some(target, |e, target| {
+                    e.cursor_pointer()
+                        .role(Role::Button)
+                        .aria_label(format!("{current_title} menu"))
+                        .hover(|e| e.bg(rgb(LINE)))
+                        .rounded(px(4.))
+                        .on_mouse_down(MouseButton::Right, context::popup(target.clone(), cx))
+                        .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
+                            s.command(
+                                Cmd::Show(Dialog::Navigation(event.position(), target.clone())),
+                                w,
+                                cx,
+                            );
+                        }))
+                        .child(glyph("down", 11., SOFT))
+                }),
         );
         if let Some(source) = self.source() {
+            if stacked {
+                title = title.child(div().flex_1());
+            }
             let online = self.index.online.contains(&source.id);
             title = title.child(if online {
                 icon_btn("refresh", "refresh", "Refresh catalog", false)
@@ -294,7 +354,7 @@ impl Workspace {
             modes = modes.child(
                 icon_btn(m.icon(), m.icon(), tip, self.mode == m)
                     .h(px(25.))
-                    .w(px(if width < 540. { 24. } else { 30. }))
+                    .w(px(if width < 540. && !stacked { 24. } else { 30. }))
                     .on_click(click(Cmd::Mode(m), cx)),
             );
         }
@@ -313,19 +373,12 @@ impl Workspace {
         } else {
             icon_btn("sort", "sort", "Sort items", false)
         };
-        row()
-            .w_full()
+        let controls = row()
             .flex_none()
-            .h(px(49.))
-            .pl(px(17.))
-            .pr(px(12.))
             .gap(px(5.))
-            .bg(rgb(PANEL))
-            .border_b_1()
-            .border_color(rgb(0x121317))
-            .child(title)
+            .when(stacked, |e| e.w_full())
             .child(modes)
-            .child(rule())
+            .child(if stacked { div().flex_1() } else { rule() })
             .child(sort.on_click(click(Cmd::Show(Dialog::Sort), cx)))
             .child(
                 row()
@@ -344,7 +397,9 @@ impl Workspace {
                         15.,
                         if n_filters > 0 { ACCENT } else { SOFT },
                     ))
-                    .when(width >= 645., |e| e.child(label("Filter", 12., SOFT)))
+                    .when(width >= 645. || stacked, |e| {
+                        e.child(label("Filter", 12., SOFT))
+                    })
                     .when(n_filters > 0, |e| {
                         e.child(bold(n_filters.to_string(), 12., ACCENT))
                     })
@@ -353,7 +408,20 @@ impl Workspace {
             .child(
                 icon_btn("more", "more", "Catalog options and export", false)
                     .on_click(click(Cmd::Show(Dialog::More), cx)),
-            )
+            );
+        row()
+            .w_full()
+            .flex_none()
+            .h(px(if stacked { 78. } else { 49. }))
+            .pl(px(17.))
+            .pr(px(12.))
+            .gap(px(5.))
+            .bg(rgb(PANEL))
+            .border_b_1()
+            .border_color(rgb(0x121317))
+            .when(stacked, |e| e.flex_col().py(px(6.)).items_start())
+            .child(title.when(stacked, |e| e.w_full()))
+            .child(controls)
     }
     fn footer(&self, sidebar_width: f32, cx: &Cx) -> Div {
         let mut bar = row()
@@ -367,6 +435,19 @@ impl Workspace {
         let n = self.index.sources.len();
         bar = bar.child(
             row()
+                .id("catalog-overview")
+                .debug_selector(|| "catalog-overview".into())
+                .role(Role::Button)
+                .aria_label("Catalog overview")
+                .tooltip(|_, cx| {
+                    cx.new(|_| Tip("Catalog overview · Search drives and storage locations".into()))
+                        .into()
+                })
+                .on_click(click(Cmd::Overview, cx))
+                .h(px(25.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(LINE)))
                 .when(self.sidebar, |v| v.w(px(sidebar_width - 16.)))
                 .gap(px(8.))
                 .child(dot(if self.index.online.is_empty() {
@@ -383,7 +464,8 @@ impl Workspace {
                     },
                     11.5,
                     SOFT,
-                )),
+                ))
+                .child(glyph("next", 12., FAINT)),
         );
         if let Some(p) = &self.progress {
             let (n, path) = p.status.clone();
@@ -397,7 +479,12 @@ impl Workspace {
                             format!(
                                 "{}  ·  {n} {}",
                                 p.verb,
-                                if n == 1 { "item" } else { "items" }
+                                match (matches!(self.transfer, settings::Transfer::Copying), n) {
+                                    (true, 1) => "preview",
+                                    (true, _) => "previews",
+                                    (false, 1) => "item",
+                                    (false, _) => "items",
+                                }
                             )
                         },
                         12.,
@@ -412,6 +499,14 @@ impl Workspace {
                             .on_click(click(Cmd::Cancel, cx)),
                     )
                 });
+        }
+        if let Some(report) = &self.last_scan {
+            bar = bar.child(
+                icon_btn("scan-report", "list", "Last scan report", false)
+                    .debug_selector(|| "scan-report".into())
+                    .when(report.attention(), |e| e.child(dot(GOLD).size(px(5.))))
+                    .on_click(click(Cmd::ScanReport(None), cx)),
+            );
         }
         if self.verification.is_some() {
             bar = bar.child(
@@ -432,23 +527,33 @@ impl Workspace {
                 11.5,
                 ACCENT,
             ));
-        } else if self.selection_count() > 1 {
-            bar = bar
-                .child(bold(
-                    format!("{} selected", self.selection_count()),
-                    11.5,
-                    ACCENT,
-                ))
-                .child(rule());
         }
-        bar = bar
-            .child(label(
-                format!("{count} item{}", if count == 1 { "" } else { "s" }),
-                11.5,
-                SOFT,
-            ))
-            .child(dot(FAINT).size(px(3.)))
-            .child(label(byte_size(self.bytes), 11.5, SOFT));
+        let selected = self.selection_count();
+        if selected > 1 {
+            let mut text = if selected == count {
+                format!("All {count} selected")
+            } else {
+                format!("{selected} of {count} selected")
+            };
+            if let Some(summary) = self.summary() {
+                text.push_str(&format!("  ·  {}", byte_size(summary.bytes)));
+            }
+            let total = format!("{count} items  ·  {} total", byte_size(self.bytes));
+            bar = bar.child(
+                bold(text, 11.5, ACCENT)
+                    .id("selection-total")
+                    .tooltip(move |_, cx| cx.new(|_| Tip(total.clone())).into()),
+            );
+        } else {
+            bar = bar
+                .child(label(
+                    format!("{count} item{}", if count == 1 { "" } else { "s" }),
+                    11.5,
+                    SOFT,
+                ))
+                .child(dot(FAINT).size(px(3.)))
+                .child(label(byte_size(self.bytes), 11.5, SOFT));
+        }
         if let Some(c) = self.source() {
             bar = bar
                 .child(rule())
@@ -458,7 +563,15 @@ impl Workspace {
                     FAINT,
                 ))
                 .when(c.skipped > 0, |e| {
-                    e.child(label(format!("{} skipped", c.skipped), 11.5, GOLD))
+                    e.child(
+                        label(format!("{} skipped", c.skipped), 11.5, GOLD)
+                            .id("footer-skipped")
+                            .role(Role::Button)
+                            .aria_label("Show skipped entries")
+                            .cursor_pointer()
+                            .hover(|e| e.underline())
+                            .on_click(click(Cmd::ScanReport(Some(c.id)), cx)),
+                    )
                 });
         }
         bar = bar.child(div().flex_1());
@@ -586,10 +699,20 @@ impl Workspace {
                     "This collection is empty",
                     "Select items in any catalog, then choose Add to collection.",
                 ),
+                Scope::VerifiedCopies if self.index.hashed == 0 => (
+                    "check",
+                    "No checksums recorded",
+                    "Enable SHA-256 when adding or refreshing a catalog.",
+                ),
                 Scope::VerifiedCopies => (
                     "check",
-                    "No verified duplicates",
-                    "Enable SHA-256 when scanning to compare file contents.",
+                    "No matching checksums",
+                    "Only files scanned with SHA-256 can be compared.",
+                ),
+                Scope::Tag(_) => (
+                    "tag",
+                    "No items with this tag",
+                    "Choose another tag or return to All Items.",
                 ),
                 Scope::Copies => (
                     "copy",
@@ -611,6 +734,17 @@ impl Workspace {
         base.child(glyph(key, 40., FAINT))
             .child(bold(title, 18., TEXT))
             .child(label(hint, 13., SOFT))
+            .when(
+                self.loc.search.is_empty()
+                    && self.loc.scope == Scope::VerifiedCopies
+                    && self.index.hashed == 0,
+                |e| {
+                    e.child(
+                        button("choose-source", "Catalog Overview…", "drive", false)
+                            .on_click(click(Cmd::Overview, cx)),
+                    )
+                },
+            )
             .when(!self.loc.search.is_empty(), |e| {
                 e.child(
                     button("reset", "Clear Search", "close", false).on_click(click(Cmd::Clear, cx)),
@@ -627,6 +761,7 @@ impl Render for Workspace {
         self.cache.update(cx, |cache, _| cache.begin_frame());
         self.sync_presentation(w, cx);
         self.prepare_photo(cx);
+        self.prepare_summary(cx);
         let root = col()
             .id("root")
             .key_context("Workspace")
@@ -686,7 +821,17 @@ impl Render for Workspace {
             .bg(rgb(BASE))
             .child(self.browser_top(workspace, cx))
             .children(filters)
-            .child(content);
+            .child(
+                col()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        context::popup(context::Target::Background, cx),
+                    )
+                    .child(content),
+            );
         let body = row()
             .flex_1()
             .min_h_0()
@@ -706,18 +851,7 @@ impl Render for Workspace {
                     s.command(Cmd::New, w, cx)
                 }
             }))
-            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
-                if let Some(drag) = &s.drag {
-                    if e.dragging() {
-                        drag.scroll(e.position.y, &s.scroll);
-                        cx.notify();
-                    } else {
-                        s.drag = None;
-                    }
-                }
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, _| s.drag = None))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|s, _, _, _| s.drag = None))
+            .child(scrollbar::track(cx))
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
                 if s.dialog.is_none() {
                     s.configure(paths.paths().to_vec(), cx);
@@ -733,9 +867,18 @@ impl Render for Workspace {
                 )
             })
             .when(client, |e| e.children(resize_areas()))
+            .when(
+                self.overview.is_some() && matches!(self.dialog, Some(Dialog::Navigation(..))),
+                |v| v.child(self.overlay(Dialog::Overview, width, 94., cx)),
+            )
             .when_some(self.dialog.clone(), |v, d| {
                 let pinned = right || (matches!(d, Dialog::Filter) && self.inspector);
-                v.child(self.overlay(d, if pinned { RIGHT } else { 0. }, cx))
+                let top = if self.stack_browser_controls(workspace) {
+                    123.
+                } else {
+                    94.
+                };
+                v.child(self.overlay(d, if pinned { width - RIGHT } else { width }, top, cx))
             })
             .when_some(
                 self.notice.clone().filter(|_| {
@@ -743,6 +886,10 @@ impl Render for Workspace {
                         self.dialog,
                         None | Some(
                             Dialog::RenameSource(_)
+                                | Dialog::Overview
+                                | Dialog::CatalogDetails(_)
+                                | Dialog::ScanReport(_)
+                                | Dialog::Relink(_)
                                 | Dialog::NameCollection(..)
                                 | Dialog::Library(_)
                                 | Dialog::Searches(_)

@@ -1,6 +1,8 @@
 //! Live workspace preferences. Scan defaults apply only to new catalogs.
 use super::*;
 use opennf::media::PreviewMode;
+mod storage;
+pub(super) use storage::Transfer;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Section {
@@ -36,6 +38,7 @@ pub(super) fn defaults(prefs: &Settings) -> ScanOptions {
     let depth = prefs.get("scan_depth").parse().ok();
     ScanOptions {
         checksums: prefs.get("scan_checksums") == "true",
+        finder_comments: cfg!(target_os = "macos") && prefs.get("scan_comments") == "true",
         auto_refresh: prefs.get("scan_mount") == "true",
         hidden: prefs.get("scan_hidden").parse().unwrap_or(base.hidden),
         previews: prefs.get("scan_previews").parse().unwrap_or(base.previews),
@@ -99,7 +102,7 @@ fn switch(
         .role(Role::Switch)
         .aria_description(hint)
         .aria_toggled(on.into())
-        .h(px(if key.starts_with("scan_") { 54. } else { 68. }))
+        .h(px(if key.starts_with("scan_") { 48. } else { 68. }))
         .justify_between()
         .mx(px(-8.))
         .px(px(8.))
@@ -333,6 +336,8 @@ impl Workspace {
                     label(
                         if section == Section::Scanning {
                             "New catalogs only. Refreshes keep their settings."
+                        } else if section == Section::Storage {
+                            "Keep original files backed up separately."
                         } else {
                             "Changes are saved automatically."
                         },
@@ -373,78 +378,6 @@ impl Workspace {
                     .child(actions),
             );
         div().child(panel)
-    }
-
-    fn storage_settings(&self, cx: &Cx) -> Div {
-        let Some(storage) = &self.prefs.storage else {
-            return col();
-        };
-        let panel = col()
-            .gap(px(10.))
-            .w_full()
-            .whitespace_normal()
-            .id("storage-scroll")
-            .overflow_y_scroll()
-            .child(bold("Current data folder", 13., TEXT))
-            .child(dialogs::body(storage.active.display().to_string()));
-        if storage.overridden() {
-            return col().child(panel.child(dialogs::body("OPENNF_DATA_DIR sets this location. Unset it and restart to use the saved location.")));
-        }
-        let mut panel = panel.child(dialogs::body("Choose an empty folder outside your catalog sources. On next launch, openNF will copy catalogs, previews and settings there. The old copy stays in place.").w_full().flex_none().debug_selector(|| "storage-description".into()))
-            .child(row().child(control(button("storage-choose", "Choose Folder…", "folder", false), "Choose Folder")
-                .on_click(cx.listener(|s, _, _, cx| s.choose_storage(cx)))));
-        if let Some(path) = &storage.pending {
-            panel = panel
-                .child(bold("After restart", 13., TEXT))
-                .child(dialogs::body(path.display().to_string()))
-                .child(
-                    row().child(
-                        control(
-                            button("storage-cancel", "Cancel Change", "", false),
-                            "Cancel Change",
-                        )
-                        .on_click(cx.listener(|s, _, _, cx| s.schedule_storage(None, cx))),
-                    ),
-                );
-        }
-        if let Some(error) = &storage.error {
-            panel = panel.child(dialogs::body(error.clone()).text_color(rgb(0xffaa99)));
-        }
-        col().min_h_0().child(panel.min_h_0().flex_1())
-    }
-
-    fn schedule_storage(&mut self, path: Option<&Path>, cx: &mut Cx) {
-        if let Some(storage) = &mut self.prefs.storage {
-            storage.error = storage.schedule(path).err().map(|e| format!("{e:#}"));
-            cx.notify();
-        }
-    }
-
-    fn choose_storage(&self, cx: &mut Cx) {
-        let request = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose empty folder".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            let result = request.await;
-            let _ = this.update(cx, |s, cx| match result {
-                Ok(Ok(Some(paths))) => {
-                    if let Some(path) = paths.first() {
-                        s.schedule_storage(Some(path), cx);
-                    }
-                }
-                Ok(Err(e)) => {
-                    if let Some(storage) = &mut s.prefs.storage {
-                        storage.error = Some(format!("Could not open the folder picker. {e}"));
-                        cx.notify();
-                    }
-                }
-                _ => {}
-            });
-        })
-        .detach();
     }
 
     fn general_settings(&self, cx: &Cx) -> Div {
@@ -548,7 +481,7 @@ impl Workspace {
             .child(line())
             .child(switch(
                 "Show grid details",
-                "Display size and file type below each name.",
+                "Show size, type or catalog below each name.",
                 self.grid_info,
                 "grid_info",
                 |s| {
@@ -627,6 +560,16 @@ impl Workspace {
                 |s| &mut s.defaults.hidden,
                 cx,
             ))
+            .when(cfg!(target_os = "macos"), |panel| {
+                panel.child(line()).child(switch(
+                    "Finder comments",
+                    "Save attached comments for search. Can slow network scans.",
+                    self.defaults.finder_comments,
+                    "scan_comments",
+                    |s| &mut s.defaults.finder_comments,
+                    cx,
+                ))
+            })
             .child(line())
             .child(switch(
                 "SHA-256 checksums",
@@ -652,14 +595,16 @@ impl Workspace {
         // any unrelated settings in this user's library.
         if let Err(err) = self.prefs.db.execute(
             "DELETE FROM settings WHERE name IN (
-                'mode', 'sections', 'sidebar', 'sidebar_width', 'inspector', 'smooth_scroll', 'zoom', 'grid_info',
-                'compact', 'sort', 'desc', 'scan_depth', 'scan_previews', 'scan_preview_mode', 'scan_archives', 'scan_hidden','list_columns','list_widths','scan_checksums','scan_mount'
+                'mode', 'sections', 'sidebar', 'sidebar_width', 'inspector', 'inspector_hidden', 'smooth_scroll', 'zoom', 'grid_info',
+                'compact', 'sort', 'desc', 'scan_depth', 'scan_previews', 'scan_preview_mode', 'scan_archives', 'scan_hidden','list_columns','list_widths','scan_checksums','scan_comments','scan_mount'
             )", []) {
             self.flash(format!("Could not reset settings. {err}"), cx);
             return;
         }
         let expanded = !self.list.expanded.is_empty();
+        let multi_catalog = self.list.multi_catalog;
         self.list = list::List::default();
+        self.list.multi_catalog = multi_catalog;
         self.mode = Mode::default();
         self.return_mode = self.mode;
         self.collapsed = 0;
@@ -667,6 +612,7 @@ impl Workspace {
         self.sidebar_width = DEFAULT_SIDEBAR_WIDTH;
         self.sidebar_drag = None;
         self.inspector = true;
+        self.inspector_hidden = 0;
         self.smooth_scroll = true;
         self.zoom = 2;
         self.grid_info = true;
@@ -730,6 +676,60 @@ mod tests {
     }
 
     #[gpui::test]
+    fn storage_copy_flow_asks_for_a_distinct_working_folder(cx: &mut gpui::TestAppContext) {
+        use crate::storage::{Storage, backup::Snapshot};
+        use std::fs;
+        let (home, view, cx) = super::super::tests::workspace(cx);
+        let active = home.0.join("db").canonicalize().unwrap();
+        let backup = home.0.join("backup");
+        let restored = home.0.join("restored");
+        fs::create_dir(&backup).unwrap();
+        fs::create_dir(&restored).unwrap();
+        cx.simulate_resize(size(px(870.), px(560.)));
+        view.update_in(cx, |s, w, cx| {
+            s.prefs.storage = Some(Storage::load(&active).unwrap());
+            s.command(Cmd::Show(Dialog::Settings(super::Section::Storage)), w, cx);
+        });
+        cx.run_until_parked();
+        let choose = |cx: &mut VisualTestContext, button: &'static str, dir: &PathBuf| {
+            press(cx, button);
+            cx.simulate_path_prompt_response(|options| {
+                assert!(options.directories && !options.files && !options.multiple);
+                Some(vec![dir.clone()])
+            });
+            cx.run_until_parked();
+        };
+        choose(cx, "settings-Back Up Library…", &backup);
+        let info = Snapshot::read(&backup).unwrap();
+        assert_eq!(info.items, 2);
+        view.read_with(cx, |s, _| {
+            assert!(matches!(s.transfer, super::Transfer::Saved(_)));
+            assert!(s.progress.is_none());
+            assert!(s.prefs.storage.as_ref().unwrap().pending.is_none());
+        });
+        choose(cx, "settings-Restore Backup…", &backup);
+        view.read_with(cx, |s, _| {
+            assert!(matches!(s.transfer, super::Transfer::Selected(_)));
+            assert!(s.prefs.storage.as_ref().unwrap().pending.is_none());
+        });
+        choose(cx, "settings-Restore to Folder…", &restored);
+        view.read_with(cx, |s, _| {
+            let storage = s.prefs.storage.as_ref().unwrap();
+            assert!(storage.restoring);
+            assert_eq!(storage.active, active);
+            assert_eq!(
+                storage.pending.as_ref(),
+                Some(&restored.canonicalize().unwrap())
+            );
+        });
+        press(cx, "settings-Cancel Change");
+        cx.run_until_parked();
+        assert_eq!(Storage::load(&active).unwrap().active, active);
+        assert!(restored.join("catalog.sqlite3").is_file());
+        assert_eq!(Snapshot::read(&backup).unwrap(), info);
+    }
+
+    #[gpui::test]
     fn scan_preview_size_is_per_catalog_and_keyboard_accessible(cx: &mut gpui::TestAppContext) {
         let (home, view, cx) = super::super::tests::workspace(cx);
         cx.simulate_resize(size(px(870.), px(560.)));
@@ -763,6 +763,8 @@ mod tests {
         assert!(cx.debug_bounds("settings-256 px").is_none());
         press(cx, "scan-Save previews and metadata");
         assert_eq!(draft(cx), PreviewMode::Small);
+        #[cfg(target_os = "macos")]
+        press(cx, "scan-Finder comments");
         press(cx, "scan-Start Scan");
         cx.run_until_parked();
         view.update_in(cx, |s, w, cx| s.command(Cmd::Refresh, w, cx));
@@ -771,6 +773,11 @@ mod tests {
         press(cx, "scan-Refresh");
         cx.run_until_parked();
         view.read_with(cx, |s, _| {
+            assert_eq!(
+                s.source().unwrap().options.finder_comments,
+                cfg!(target_os = "macos")
+            );
+            assert!(!s.defaults.finder_comments);
             assert_eq!(
                 s.source().unwrap().options.preview_mode,
                 PreviewMode::Embedded
@@ -829,6 +836,8 @@ mod tests {
         ] {
             press(cx, id);
         }
+        #[cfg(target_os = "macos")]
+        press(cx, "settings-Finder comments");
         let saved = Settings::open(&home.0).unwrap();
         view.read_with(cx, |app, _| {
             assert!(!app.sidebar && !app.inspector && !app.smooth_scroll);
@@ -841,6 +850,7 @@ mod tests {
                 app.defaults,
                 ScanOptions {
                     hidden: true,
+                    finder_comments: cfg!(target_os = "macos"),
                     previews: false,
                     preview_mode: PreviewMode::Embedded,
                     archives: false,

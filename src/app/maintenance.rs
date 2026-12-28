@@ -118,8 +118,10 @@ impl Workspace {
         self.run_scans(scans, true, cx);
     }
 
-    pub(super) fn verify(&mut self, cx: &mut Cx) {
-        let Some(source) = self.source() else { return };
+    pub(super) fn verify(&mut self, previous: &Option<Dialog>, cx: &mut Cx) {
+        let Some(source) = self.menu_source(previous) else {
+            return;
+        };
         if self.progress.is_some() || self.loading || self.history.busy {
             self.flash("Wait for the current task to finish.", cx);
             return;
@@ -289,6 +291,12 @@ impl Workspace {
                     }),
                 )
                 .w_full()
+                .with_decoration(scrollbar::Bar::new(
+                    cx,
+                    &self.panel_scroll,
+                    "issues-scrollbar",
+                ))
+                .track_scroll(&self.panel_scroll)
                 .h(px(len.min(7) as f32 * 27.))
                 .rounded(px(6.))
                 .bg(rgb(BASE)),

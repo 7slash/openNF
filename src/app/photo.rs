@@ -43,7 +43,7 @@ impl Workspace {
     pub(super) fn prepare_photo(&mut self, cx: &mut Cx) {
         let visible = self.presentation.is_some()
             || matches!(self.mode, Mode::Gallery | Mode::Columns)
-            || (self.inspector && self.selection_count() == 1);
+            || self.inspector_preview();
         let requested = self
             .current()
             .filter(|item| visible && self.can_load_photo(item))
@@ -128,7 +128,7 @@ impl Workspace {
                         return;
                     }
                     if let Some(path) = &thumbnail {
-                        cache::paint(&cache, (path, miniature.as_ref()), bounds, w, cx);
+                        cache::paint(&cache, (path, miniature.as_ref()), bounds, false, w, cx);
                     }
                 },
             )

@@ -88,6 +88,23 @@ fn ensure_path(db: &Connection, path: &str) -> Result<()> {
 }
 
 impl Tree {
+    /// Match all terms across the catalog and its local description. Never
+    /// probe the source when narrowing a list of disconnected drives.
+    pub(super) fn matches(&self, catalog: &Catalog, lowercase: &str) -> bool {
+        if lowercase.trim().is_empty() {
+            return true;
+        }
+        let mut haystack = format!("{}\n{}", catalog.name, catalog.root.display());
+        if let Some(card) = self.cards.get(&catalog.id) {
+            for field in [&card.location, &card.folder, &card.notes] {
+                haystack.push('\n');
+                haystack.push_str(field);
+            }
+        }
+        let lower = haystack.to_lowercase();
+        lowercase.split_whitespace().all(|q| lower.contains(q))
+    }
+
     pub(super) fn load(db: &Connection) -> Result<Self> {
         db.execute_batch("CREATE TABLE IF NOT EXISTS catalog_folders(path TEXT PRIMARY KEY,folded INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS catalog_cards(catalog INTEGER PRIMARY KEY,folder TEXT NOT NULL,
@@ -227,6 +244,44 @@ impl Tree {
 }
 
 impl Workspace {
+    fn reload_tree(&mut self) -> Result<()> {
+        let mut tree = Tree::load(&self.prefs.db)?;
+        tree.rebuild(&self.index.sources);
+        self.prefs.tree = tree;
+        self.collapsed &= !1;
+        self.prefs.set("sections", &self.collapsed.to_string());
+        Ok(())
+    }
+
+    /// Move the catalog card only. Use its current shelf and notes even if
+    /// the card changed after the gesture started.
+    pub(super) fn move_catalog(&mut self, id: i64, folder: &str, cx: &mut Cx) {
+        if self.dialog.is_some() || self.index.source(id).is_none() {
+            return;
+        }
+        let tree = &self.prefs.tree;
+        if !folder.is_empty() && !tree.folders.contains_key(folder) {
+            self.flash("That catalog folder no longer exists.", cx);
+            return;
+        }
+        let card = tree.cards.get(&id).cloned().unwrap_or_default();
+        if card.folder == folder {
+            return;
+        }
+        let result = tree
+            .save(
+                &mut self.prefs.db,
+                &Panel::Card(id),
+                [folder, &card.location, &card.notes],
+            )
+            .and_then(|_| self.reload_tree());
+        match result {
+            Ok(()) if folder.is_empty() => self.flash("Moved to the top level of Catalogs", cx),
+            Ok(()) => self.flash(format!("Moved catalog to “{folder}”"), cx),
+            Err(e) => self.flash(e.to_string(), cx),
+        }
+    }
+
     pub(super) fn library_command(
         &mut self,
         action: Action,
@@ -266,7 +321,7 @@ impl Workspace {
                 ids.sort_unstable();
                 if ids.is_empty() {
                     self.flash(
-                        "This folder is empty. Edit a catalog’s details to move it here.",
+                        "This folder is empty. Drag a catalog here or edit its details.",
                         cx,
                     );
                 } else {
@@ -286,7 +341,9 @@ impl Workspace {
                 [path, String::new(), String::new()],
             ),
             Action::Card => {
-                let Some(source) = self.source() else { return };
+                let Some(source) = self.menu_source(&old) else {
+                    return;
+                };
                 let card = tree.cards.get(&source.id).cloned().unwrap_or_default();
                 (
                     Panel::Card(source.id),
@@ -300,13 +357,9 @@ impl Workspace {
                 let fields = self.fields.each_ref().map(|field| field.read(cx).text());
                 let result = tree
                     .save(&mut self.prefs.db, &panel, fields)
-                    .and_then(|_| Tree::load(&self.prefs.db));
+                    .and_then(|_| self.reload_tree());
                 match result {
-                    Ok(mut tree) => {
-                        tree.rebuild(&self.index.sources);
-                        self.prefs.tree = tree;
-                        self.collapsed &= !1;
-                        self.prefs.set("sections", &self.collapsed.to_string());
+                    Ok(()) => {
                         self.flash("Catalog library updated", cx);
                     }
                     Err(e) => {
@@ -323,41 +376,58 @@ impl Workspace {
 
     pub(super) fn library_panel(&self, panel: Panel, cx: &Cx) -> Div {
         use dialogs::{actions, body, field, modal};
-        match panel{
-            Panel::Card(id)=>{
-                let mut m=modal("Organize catalog",cx).w(px(488.)).gap(px(12.));
-                if let Some(source)=self.index.source(id){m=m.child(bold(source.name.clone(),13.,ACCENT))}
-                m=m.child(field("Catalog folder",&self.fields[0]));
-                if !self.prefs.tree.folders.is_empty(){
-                    m=m.child(self.folder_choices(cx));
+        match panel {
+            Panel::Card(id) => {
+                let mut panel = modal("Organize catalog", cx).w(px(488.)).gap(px(10.));
+                if let Some(source) = self.index.source(id) {
+                    panel = panel.child(bold(source.name.clone(), 13., ACCENT).text_ellipsis_middle());
                 }
-                m.child(body("Choose a folder or type a path like Clients/2026. Leave it blank to keep this catalog at the top level.").text_size(px(12.)))
-                    .child(field("Physical location",&self.fields[1]))
-                    .child(field("Catalog notes",&self.fields[2]))
-                    .child(actions("Save",Cmd::Library(Action::Save),cx))
+                panel = panel.child(field("Catalog folder", &self.fields[0]));
+                if !self.prefs.tree.folders.is_empty() {
+                    panel = panel.child(self.folder_choices(id, cx));
+                }
+                let help = "Type a path like Clients/2026 or leave blank for the top level.";
+                panel.child(body(help).text_size(px(12.)))
+                    .child(field("Physical location", &self.fields[1]))
+                    .child(dialogs::note_field("Catalog notes", &self.fields[2]))
+                    .child(actions("Save", Cmd::Library(Action::Save), cx))
             }
-            Panel::Folder(ref old)=>{
-                let mut m=modal(if old.is_some(){"Edit catalog folder"}else{"New catalog folder"},cx)
-                    .child(field("Folder path",&self.fields[0]))
+            Panel::Folder(ref old) => {
+                let title = if old.is_some() { "Edit catalog folder" } else { "New catalog folder" };
+                let mut panel = modal(title, cx)
+                    .child(field("Folder path", &self.fields[0]))
                     .child(body("Use / between levels, for example Archive/2026. Changes affect only the sidebar."));
-                if let Some(p)=old{
-                    m=m.child(row().gap(px(8.))
-                        .child(button("subfolder","New subfolder…","plus",false).on_click(click(Cmd::Library(Action::New(format!("{p}/"))),cx)))
-                        .child(button("delete-folder","Remove folder…","trash",false).on_click(click(Cmd::Show(Dialog::Library(Panel::Delete(p.clone()))),cx))));
+                if let Some(p) = old {
+                    let new = Cmd::Library(Action::New(format!("{p}/")));
+                    let delete = Cmd::Show(Dialog::Library(Panel::Delete(p.clone())));
+                    panel = panel.child(
+                        row().gap(px(8.))
+                            .child(button("subfolder", "New subfolder…", "plus", false).on_click(click(new, cx)))
+                            .child(button("delete-folder", "Remove folder…", "trash", false).on_click(click(delete, cx)))
+                    );
                 }
-                m.child(actions(if old.is_some(){"Save"}else{"Create"},Cmd::Library(Action::Save),cx))
+                let action = if old.is_some() { "Save" } else { "Create" };
+                panel.child(actions(action, Cmd::Library(Action::Save), cx))
             }
-            Panel::Delete(p)=>modal("Remove catalog folder?",cx)
-                .child(body(format!("The catalogs and subfolders in “{p}” will move up one level. All original files and snapshots stay in place.")))
-                .child(actions("Remove folder",Cmd::Library(Action::Save),cx))
+            Panel::Delete(p) => modal("Remove catalog folder?", cx)
+                .child(bold(p, 13., TEXT).text_ellipsis_middle())
+                .child(body("The catalogs and subfolders in this folder will move up one level. All original files and snapshots stay in place."))
+                .child(actions("Remove Folder", Cmd::Library(Action::Save), cx))
         }
     }
 
-    fn folder_choices(&self, cx: &Cx) -> Div {
-        let paths = std::iter::once(String::new())
+    fn folder_choices(&self, id: i64, cx: &Cx) -> Div {
+        let mut paths = std::iter::once(String::new())
             .chain(self.prefs.tree.folders.keys().cloned())
             .collect::<Vec<_>>();
-        let height = paths.len().min(4) as f32 * 26.;
+        // Keep the saved folder in view. Don't reorder choices as the user types.
+        if let Some(card) = self.prefs.tree.cards.get(&id)
+            && let Some(pos) = paths.iter().position(|p| *p == card.folder)
+            && pos > 1
+        {
+            paths[1..=pos].rotate_right(1);
+        }
+        let height = paths.len().min(3) as f32 * 26.;
         col().bg(rgb(BASE)).rounded(px(6.)).child(
             uniform_list(
                 "folder-choices",
@@ -370,9 +440,11 @@ impl Workspace {
                             row()
                                 .id(("choose-folder", n))
                                 .h(px(26.))
+                                .w_full()
                                 .px(px(9.))
                                 .gap(px(7.))
                                 .cursor_pointer()
+                                .when(selected, |row| row.bg(rgb(ACTIVE)))
                                 .hover(|e| e.bg(rgb(ACTIVE)))
                                 .child(glyph(if n == 0 { "library" } else { "folder" }, 14., SOFT))
                                 .child(
@@ -385,8 +457,10 @@ impl Workspace {
                                         12.,
                                         if selected { ACCENT } else { TEXT },
                                     )
-                                    .flex_1(),
+                                    .flex_1()
+                                    .text_ellipsis_middle(),
                                 )
+                                .when(selected, |e| e.child(glyph("check", 13., ACCENT)))
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.fields[0].update(cx, |f, cx| f.set_text(p.clone(), cx));
                                     cx.notify();
@@ -395,6 +469,12 @@ impl Workspace {
                         .collect::<Vec<_>>()
                 }),
             )
+            .with_decoration(scrollbar::Bar::new(
+                cx,
+                &self.panel_scroll,
+                "folders-scrollbar",
+            ))
+            .track_scroll(&self.panel_scroll)
             .h(px(height))
             .w_full(),
         )

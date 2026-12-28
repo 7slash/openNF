@@ -3,6 +3,14 @@
 use super::*;
 use crate::{AddCatalog, CloseWindow, Find, Quit, input};
 
+pub(super) const REVEAL: &str = if cfg!(target_os = "macos") {
+    "Reveal in Finder"
+} else if cfg!(windows) {
+    "Show in File Explorer"
+} else {
+    "Show in File Manager"
+};
+
 actions!(
     opennf,
     [
@@ -15,12 +23,18 @@ actions!(
         RefreshCatalog,
         RefreshAll,
         VerifyCatalog,
+        LastScanReport,
         CreateFolder,
         OrganizeCatalog,
         SearchCatalogs,
         QuickLook,
         FullScreenGallery,
         OpenWith,
+        RevealOriginal,
+        OpenOriginal,
+        Locate,
+        LocateArchive,
+        CompareCopies,
         FinderTags,
         RemoveCatalog,
         StopScan,
@@ -56,25 +70,21 @@ enum Browse {
     Recent,
     Duplicates,
     Verified,
+    Overview,
 }
 
 #[derive(Action, Clone, Copy, Debug, PartialEq)]
 #[action(namespace = opennf, no_json)]
 enum Selected {
     CopyPaths,
+    CopyNames,
+    CopyRelative,
+    CopyDetails,
     Edit,
     Favorite,
     Rate(u8),
     Export,
     Organize,
-}
-
-#[derive(Action, Clone, Copy, Debug, PartialEq)]
-#[action(namespace = opennf, no_json)]
-enum SingleItem {
-    Open,
-    Reveal,
-    Locate,
 }
 
 #[derive(Action, Clone, Copy, Debug, PartialEq)]
@@ -106,11 +116,11 @@ impl Workspace {
             KeyBinding::new(key("cmd-shift-e", "ctrl-shift-e"), S::Export, None),
             KeyBinding::new(
                 key("cmd-down", "ctrl-down"),
-                SingleItem::Open,
+                OpenOriginal,
                 Some("!TextField"),
             ),
-            KeyBinding::new(key("cmd-shift-r", "ctrl-shift-r"), SingleItem::Reveal, None),
-            KeyBinding::new(key("cmd-l", "ctrl-l"), SingleItem::Locate, None),
+            KeyBinding::new(key("cmd-shift-r", "ctrl-shift-r"), RevealOriginal, None),
+            KeyBinding::new(key("cmd-l", "ctrl-l"), Locate, None),
             KeyBinding::new(key("cmd-shift-c", "ctrl-shift-c"), S::CopyPaths, None),
             KeyBinding::new(key("cmd-t", "ctrl-t"), S::Edit, None),
             KeyBinding::new(key("cmd-g", "ctrl-g"), S::Organize, None),
@@ -128,6 +138,7 @@ impl Workspace {
                 Some("!TextField"),
             ),
             KeyBinding::new(key("cmd-shift-i", "ctrl-shift-i"), CatalogInfo, None),
+            KeyBinding::new(key("cmd-shift-o", "ctrl-shift-o"), B::Overview, None),
             KeyBinding::new(key("cmd-[", "alt-left"), GoBack, Some("!TextField")),
             KeyBinding::new(key("cmd-]", "alt-right"), GoForward, Some("!TextField")),
             KeyBinding::new(key("cmd-up", "alt-up"), GoUp, Some("!TextField")),
@@ -241,19 +252,12 @@ impl Workspace {
         .into_iter()
         .enumerate()
         .map(|(n, title)| item(title, S::Rate(n as u8)));
-        let reveal = if mac {
-            "Reveal in Finder"
-        } else if cfg!(windows) {
-            "Show in File Explorer"
-        } else {
-            "Show in File Manager"
-        };
         let mut files = vec![
             item("Add Catalog…", AddCatalog),
             item("New Collection…", B::NewCollection),
             item("New Empty Collection…", B::EmptyCollection),
             sep(),
-            item("Open", SingleItem::Open),
+            item("Open", OpenOriginal),
         ];
         if mac {
             files.extend([
@@ -263,7 +267,13 @@ impl Workspace {
             ]);
         }
         files.extend([
-            item(reveal, SingleItem::Reveal),
+            item(REVEAL, RevealOriginal),
+            item("Show Containing Archive", LocateArchive),
+            item("Compare Copies…", CompareCopies),
+            sep(),
+            item("Copy Names", S::CopyNames),
+            item("Copy Relative Paths", S::CopyRelative),
+            item("Copy Details", S::CopyDetails),
             item("Copy Paths", S::CopyPaths),
             sep(),
             item("Export Results as CSV…", ExportResults),
@@ -280,7 +290,7 @@ impl Workspace {
                 item("Back", GoBack),
                 item("Forward", GoForward),
                 item("Up One Level", GoUp),
-                item("Show in Catalog", SingleItem::Locate),
+                item("Show in Catalog", Locate),
                 sep(),
                 item("All Items", B::Library),
                 item("Recent Files", B::Recent),
@@ -289,12 +299,14 @@ impl Workspace {
                 item("Verified Duplicates", B::Verified),
             ]),
             Menu::new("Catalog").items([
+                item("Catalog Overview…", B::Overview),
                 item("New Catalog Folder…", CreateFolder),
                 item("Catalog Information…", CatalogInfo),
                 item("Organize Catalog…", OrganizeCatalog),
                 item("Refresh Catalog…", RefreshCatalog),
                 item("Refresh All Online", RefreshAll),
                 item("Verify Checksums…", VerifyCatalog),
+                item("Last Scan Report…", LastScanReport),
                 item("Cancel Task", StopScan),
                 sep(),
                 item("Rename Catalog…", RenameCatalog),
@@ -368,6 +380,7 @@ impl Workspace {
                 Recent => Cmd::Scope(Scope::Recent),
                 Duplicates => Cmd::Scope(Scope::Copies),
                 Verified => Cmd::Scope(Scope::VerifiedCopies),
+                Overview => Cmd::Overview,
             };
             s.run_menu(cmd, w, cx);
         }));
@@ -380,6 +393,9 @@ impl Workspace {
                 Cmd::Searches(searches::Action::Choose),
                 cx,
             ));
+        if self.last_scan.is_some() {
+            root = root.on_action(bound::<LastScanReport>(Cmd::ScanReport(None), cx));
+        }
         if !self.index.sources.is_empty()
             && self.progress.is_none()
             && !self.loading
@@ -399,6 +415,11 @@ impl Workspace {
                     .on_action(cx.listener(|s, action: &Selected, w, cx| {
                         let cmd = match *action {
                             Selected::CopyPaths => Cmd::Copy,
+                            Selected::CopyNames => Cmd::CopyAs(selection::CopyFormat::Name),
+                            Selected::CopyRelative => {
+                                Cmd::CopyAs(selection::CopyFormat::RelativePath)
+                            }
+                            Selected::CopyDetails => Cmd::CopyAs(selection::CopyFormat::Details),
                             Selected::Edit => Cmd::Edit,
                             Selected::Favorite => Cmd::Favorite,
                             Selected::Rate(n) => Cmd::Rate(n),
@@ -409,20 +430,32 @@ impl Workspace {
                     }));
             }
             if n == 1 {
-                if cfg!(target_os = "macos") && self.current().is_some_and(|i| !i.archived) {
-                    root = root
-                        .on_action(bound::<QuickLook>(Cmd::QuickLook, cx))
-                        .on_action(bound::<OpenWith>(Cmd::OpenWith, cx))
-                        .on_action(bound::<FinderTags>(Cmd::FinderTags, cx));
+                let item = self.current().unwrap();
+                let original = self.can_use_original(item);
+                if self.index.container(item) || original {
+                    root = root.on_action(bound::<OpenOriginal>(Cmd::Open, cx));
                 }
-                root = root.on_action(cx.listener(|s, action: &SingleItem, w, cx| {
-                    let cmd = match action {
-                        SingleItem::Open => Cmd::Open,
-                        SingleItem::Reveal => Cmd::Reveal,
-                        SingleItem::Locate => Cmd::Locate,
-                    };
-                    s.run_menu(cmd, w, cx);
-                }));
+                if original {
+                    root = root.on_action(bound::<RevealOriginal>(Cmd::Reveal, cx));
+                }
+                if item.archived {
+                    root = root.on_action(bound::<LocateArchive>(Cmd::LocateArchive, cx));
+                }
+                if self.index.has_copy_candidates(self.results[self.selected]) {
+                    root = root.on_action(bound::<CompareCopies>(Cmd::CompareCopies, cx));
+                }
+                if cfg!(target_os = "macos") {
+                    if !item.archived && (original || item.thumbnail.is_some()) {
+                        root = root.on_action(bound::<QuickLook>(Cmd::QuickLook, cx));
+                    }
+                    if original {
+                        root = root.on_action(bound::<OpenWith>(Cmd::OpenWith, cx));
+                    }
+                    if self.can_write_finder(item) {
+                        root = root.on_action(bound::<FinderTags>(Cmd::FinderTags, cx));
+                    }
+                }
+                root = root.on_action(bound::<Locate>(Cmd::Locate, cx));
             } else if n > 1 {
                 root = root.on_action(bound::<ClearMultiSelection>(Cmd::ClearSelection, cx));
             }
@@ -436,9 +469,13 @@ impl Workspace {
                 ))
                 .on_action(bound::<GoUp>(Cmd::Up, cx));
             if self.progress.is_none() && !self.loading && !self.history.busy {
+                if self.index.online.contains(&source.id) {
+                    root = root.on_action(bound::<RefreshCatalog>(Cmd::Refresh, cx));
+                    if source.options.checksums {
+                        root = root.on_action(bound::<VerifyCatalog>(Cmd::Verify, cx));
+                    }
+                }
                 root = root
-                    .on_action(bound::<RefreshCatalog>(Cmd::Refresh, cx))
-                    .on_action(bound::<VerifyCatalog>(Cmd::Verify, cx))
                     .on_action(bound::<RenameCatalog>(Cmd::RenameCatalog, cx))
                     .on_action(bound::<RelinkCatalog>(Cmd::RelinkCatalog, cx))
                     .on_action(bound::<RemoveCatalog>(
@@ -557,9 +594,9 @@ impl ActionsPanel {
                     let group = menu.name.to_string();
                     let aliases = if action.partial_eq(&Browse::Settings) {
                         "preferences options"
-                    } else if action.partial_eq(&SingleItem::Reveal) {
+                    } else if action.partial_eq(&RevealOriginal) {
                         "reveal file manager"
-                    } else if action.partial_eq(&SingleItem::Locate) {
+                    } else if action.partial_eq(&Locate) {
                         "locate enclosing folder"
                     } else if action.partial_eq(&RelinkCatalog) {
                         "relink"
@@ -763,7 +800,7 @@ impl Render for Palette {
 
 #[cfg(all(test, feature = "visual-test"))]
 mod tests {
-    use super::{Browse, Cmd, Dialog, Mode, RefreshCatalog, Selected, SingleItem, Sort, input};
+    use super::{Browse, Cmd, Dialog, Mode, OpenOriginal, RefreshCatalog, Selected, Sort, input};
     use crate::app::tests::workspace;
     use gpui::TestAppContext;
 
@@ -794,7 +831,7 @@ mod tests {
         view.read_with(cx, |s, _| assert_eq!(s.selection_count(), 2));
         cx.update(|w, cx| {
             assert!(w.is_action_available(&Selected::Export, cx));
-            assert!(!w.is_action_available(&SingleItem::Open, cx));
+            assert!(!w.is_action_available(&OpenOriginal, cx));
         });
         cx.simulate_keystrokes(&format!("{MOD}-shift-a {MOD}-,"));
         cx.dispatch_action(Browse::Mode(Mode::List));

@@ -84,6 +84,7 @@ impl Painter<'_> {
                 &tile.cache,
                 (p, item.miniature.as_ref()),
                 preview,
+                true,
                 self.w,
                 self.cx,
             )
@@ -182,14 +183,27 @@ impl Painter<'_> {
         }
         let caption = if tile.index.container(item) {
             let n = tile.index.children(item.catalog_id, &item.path).len();
-            format!("{n} item{}", if n == 1 { "" } else { "s" })
+            let contents = format!("{n} item{}", if n == 1 { "" } else { "s" });
+            if width >= px(153.) && (!tile.multi_catalog || item.archived) {
+                format!("{contents} · {}", byte_size(item.size))
+            } else {
+                contents
+            }
         } else {
             byte_size(item.size)
         };
         let mut info = line(24., 17.);
+        let source = tile
+            .multi_catalog
+            .then(|| tile.index.source(item.catalog_id))
+            .flatten();
         let right = if item.archived {
             px(16.)
-        } else if width < px(123.) {
+        } else if source.is_some() && width >= px(118.) {
+            (width - px(65.)).min(px(114.))
+        } else if width < px(123.)
+            || tile.index.container(item) && width >= px(153.) && width < px(200.)
+        {
             px(0.)
         } else {
             px(61.)
@@ -212,7 +226,11 @@ impl Painter<'_> {
         } else if right > px(0.) {
             info.origin.x = info.right();
             info.size.width = right;
-            self.text(item.kind.label(), 11., FAINT, info, TextAlign::Right);
+            if let Some(catalog) = source {
+                self.text(catalog.name.clone(), 11., FAINT, info, TextAlign::Right);
+            } else {
+                self.text(item.kind.label(), 11., FAINT, info, TextAlign::Right);
+            }
         }
     }
 }
@@ -223,6 +241,7 @@ struct Tile {
     cache: Entity<cache::Previews>,
     selected: bool,
     info: bool,
+    multi_catalog: bool,
     preview_height: Pixels,
 }
 
@@ -235,6 +254,7 @@ impl Workspace {
             cache: self.cache.clone(),
             selected,
             info: self.grid_info,
+            multi_catalog: self.list.multi_catalog,
             preview_height: px(height),
         };
         div()

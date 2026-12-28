@@ -4,23 +4,80 @@ use super::*;
 use std::ops::Range;
 
 pub(super) struct Drag {
+    handle: ScrollHandle,
     anchor: f32,
     start: f32,
     scale: f32,
     max: f32,
 }
 impl Drag {
-    pub(super) fn scroll(&self, y: Pixels, handle: &UniformListScrollHandle) {
+    fn scroll(&self, y: Pixels) {
         let distance = (self.start + (f32::from(y) - self.anchor) * self.scale).clamp(0., self.max);
-        handle
-            .0
-            .borrow()
-            .base_handle
-            .set_offset(point(px(0.), px(-distance)));
+        self.handle.set_offset(point(px(0.), px(-distance)));
     }
 }
 
-pub(super) struct Bar(pub WeakEntity<Workspace>);
+// The thumb and modal backdrops occlude the browser's hitbox. Track the
+// captured gesture across the entire window until the button is released.
+pub(super) fn track(cx: &Cx) -> impl IntoElement + use<> {
+    let view = cx.weak_entity();
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            let target = view.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                let _ = target.update(cx, |s, cx| {
+                    if let Some(drag) = &s.drag {
+                        if event.dragging() {
+                            drag.scroll(event.position.y);
+                            cx.notify();
+                        } else {
+                            s.drag = None;
+                        }
+                    }
+                });
+            });
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                    let _ = view.update(cx, |s, cx| {
+                        if let Some(drag) = s.drag.take() {
+                            drag.scroll(event.position.y);
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
+pub(super) struct Bar {
+    pub workspace: WeakEntity<Workspace>,
+    handle: UniformListScrollHandle,
+    id: &'static str,
+    inset: Pixels,
+}
+
+impl Bar {
+    pub(super) fn new(cx: &Cx, handle: &UniformListScrollHandle, id: &'static str) -> Self {
+        Self {
+            workspace: cx.weak_entity(),
+            handle: handle.clone(),
+            id,
+            inset: px(0.),
+        }
+    }
+
+    pub(super) fn inset(mut self, inset: Pixels) -> Self {
+        self.inset = inset;
+        self
+    }
+}
 
 impl UniformListDecoration for Bar {
     fn compute(
@@ -43,15 +100,17 @@ impl UniformListDecoration for Bar {
         let scale = max / (height - thumb);
         let pos = (-f32::from(offset.y) / scale).clamp(0., height - thumb);
         let top = f32::from(bounds.origin.y - offset.y);
-        let view = self.0.clone();
+        let view = self.workspace.clone();
+        let handle = self.handle.clone();
+        let id = self.id;
         div()
             .size_full()
             .child(
                 div()
-                    .id("scrollbar")
-                    .debug_selector(|| "scrollbar".into())
+                    .id(id)
+                    .debug_selector(move || id.into())
                     .absolute()
-                    .right_0()
+                    .right(self.inset)
                     .top(-offset.y)
                     .h(bounds.size.height)
                     .w(px(11.))
@@ -66,6 +125,7 @@ impl UniformListDecoration for Bar {
                             local - thumb / 2.
                         };
                         let drag = Drag {
+                            handle: handle.0.borrow().base_handle.clone(),
                             anchor,
                             start: grab * scale,
                             scale,
@@ -73,7 +133,7 @@ impl UniformListDecoration for Bar {
                         };
                         let _ = view.update(cx, |s, cx| {
                             s.motion.cancel();
-                            drag.scroll(event.position.y, &s.scroll);
+                            drag.scroll(event.position.y);
                             s.drag = Some(drag);
                             cx.notify();
                         });

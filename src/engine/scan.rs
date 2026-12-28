@@ -122,7 +122,7 @@ pub(super) fn run(
             path BLOB PRIMARY KEY, folder INTEGER, archived INTEGER,
             size INTEGER, modified INTEGER, nanos INTEGER, created INTEGER,
             thumbnail TEXT, miniature BLOB, details TEXT, file_key TEXT, checksum TEXT,
-            finder_tags TEXT, finder_color INTEGER
+            finder_tags TEXT, finder_color INTEGER, finder_comment TEXT
          ) WITHOUT ROWID;",
     )?;
     let previous = snapshot(&staging, &root)?;
@@ -160,6 +160,7 @@ pub(super) fn run(
         count: 0,
         bytes: 0,
         skipped: 0,
+        skipped_entries: Default::default(),
         identity: Some(volume.identity),
         identity_conflict: false,
         revision: previous.as_ref().map_or(1, |old| old.revision + 1),
@@ -220,22 +221,33 @@ pub(super) fn run(
     catalog.scanned = Utc::now().timestamp();
     catalog.id = tx.query_row(
         "INSERT INTO catalogs(root,scanned,item_count,bytes,skipped,hidden,previews,archives,max_depth,
-            checksums,auto_refresh,exclusions,identity,capacity,available,preview_version,preview_mode)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            checksums,auto_refresh,exclusions,identity,capacity,available,preview_version,preview_mode,finder_comments)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(root) DO UPDATE SET
             revision=revision+1, relinked=0, scanned=excluded.scanned, item_count=excluded.item_count,
             bytes=excluded.bytes, skipped=excluded.skipped, hidden=excluded.hidden,
             previews=excluded.previews, archives=excluded.archives, max_depth=excluded.max_depth,
             checksums=excluded.checksums, auto_refresh=excluded.auto_refresh, exclusions=excluded.exclusions,
             identity=excluded.identity, capacity=excluded.capacity, available=excluded.available,
-            preview_version=excluded.preview_version, preview_mode=excluded.preview_mode
+            preview_version=excluded.preview_version, preview_mode=excluded.preview_mode,
+            finder_comments=excluded.finder_comments
          RETURNING id",
         params![encode(&catalog.root),catalog.scanned,catalog.count,catalog.bytes,catalog.skipped,
                 options.hidden,options.previews,options.archives,options.max_depth,options.checksums,
                 options.auto_refresh,catalog.exclusions,catalog.identity,catalog.capacity,catalog.available,
-                PREVIEW_VERSION,options.preview_mode.value()],
+                PREVIEW_VERSION,options.preview_mode.value(),options.finder_comments],
         |row| row.get(0),
     )?;
+    // Publish examples in the same transaction as the snapshot. A canceled
+    // refresh must not replace a previous scan's diagnostics.
+    tx.execute("DELETE FROM scan_issues WHERE catalog_id=?", [catalog.id])?;
+    if !catalog.skipped_entries.is_empty() {
+        let mut insert =
+            tx.prepare("INSERT INTO scan_issues(catalog_id,ordinal,path,reason) VALUES(?,?,?,?)")?;
+        for (n, (path, reason)) in catalog.skipped_entries.iter().enumerate() {
+            insert.execute(params![catalog.id, n, encode(path), reason])?;
+        }
+    }
     catalog.identity_conflict = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM catalogs WHERE id<>? AND identity=?)",
         params![catalog.id, catalog.identity],
@@ -267,18 +279,19 @@ pub(super) fn run(
     };
     tx.execute(
         "INSERT INTO items(catalog_id,path,folder,archived,size,modified,nanos,created,thumbnail,miniature,details,
-            file_key,checksum,finder_tags,finder_color)
+            file_key,checksum,finder_tags,finder_color,finder_comment)
          SELECT ?,path,folder,archived,size,modified,nanos,created,thumbnail,miniature,details,
-            file_key,checksum,finder_tags,finder_color FROM staged WHERE true
+            file_key,checksum,finder_tags,finder_color,finder_comment FROM staged WHERE true
          ON CONFLICT(catalog_id,path) DO UPDATE SET
             folder=excluded.folder, archived=excluded.archived, size=excluded.size,
             modified=excluded.modified, nanos=excluded.nanos, created=excluded.created,
             thumbnail=excluded.thumbnail, miniature=excluded.miniature, details=excluded.details, file_key=excluded.file_key,
-            checksum=excluded.checksum, finder_tags=excluded.finder_tags, finder_color=excluded.finder_color
-         WHERE (folder,archived,size,modified,nanos,created,thumbnail,miniature,details,file_key,checksum,finder_tags,finder_color) IS NOT
+            checksum=excluded.checksum, finder_tags=excluded.finder_tags, finder_color=excluded.finder_color,
+            finder_comment=excluded.finder_comment
+         WHERE (folder,archived,size,modified,nanos,created,thumbnail,miniature,details,file_key,checksum,finder_tags,finder_color,finder_comment) IS NOT
                (excluded.folder,excluded.archived,excluded.size,excluded.modified,excluded.nanos,
                 excluded.created,excluded.thumbnail,excluded.miniature,excluded.details,excluded.file_key,excluded.checksum,
-                excluded.finder_tags,excluded.finder_color)",
+                excluded.finder_tags,excluded.finder_color,excluded.finder_comment)",
         [catalog.id],
     )?;
     check_cancel(cancel)?;
@@ -368,6 +381,7 @@ struct Entry {
     checksum: Option<String>,
     finder_tags: String,
     finder_color: u8,
+    finder_comment: String,
 }
 
 impl Entry {
@@ -401,6 +415,13 @@ struct Scanner<'a> {
 }
 
 impl Scanner<'_> {
+    fn skipped(&mut self, relative: &Path, reason: &str) {
+        self.catalog.skipped += 1;
+        if self.catalog.skipped_entries.len() < 100 {
+            std::sync::Arc::make_mut(&mut self.catalog.skipped_entries)
+                .push((relative.to_owned(), reason.to_owned()));
+        }
+    }
     /// A transient permissions error must not turn into deletion of the old
     /// subtree (and possibly years of annotations) on an automatic refresh.
     fn inaccessible(&mut self, path: &Path) -> Result<()> {
@@ -417,7 +438,10 @@ impl Scanner<'_> {
                 path.display()
             );
         }
-        self.catalog.skipped += 1;
+        self.skipped(
+            path.strip_prefix(&self.catalog.root)?,
+            "Could not read file information",
+        );
         Ok(())
     }
 
@@ -442,7 +466,7 @@ impl Scanner<'_> {
                 relative.display()
             );
         }
-        self.catalog.skipped += 1;
+        self.skipped(relative, "Could not read folder or archive contents");
         Ok(())
     }
 
@@ -469,7 +493,10 @@ impl Scanner<'_> {
                         self.previous.is_none(),
                         "Cannot read a folder entry. Previous catalog kept."
                     );
-                    self.catalog.skipped += 1;
+                    self.skipped(
+                        dir.strip_prefix(&self.catalog.root)?,
+                        "Unreadable directory entry",
+                    );
                     continue;
                 };
                 if !options.hidden && child.file_name().as_encoded_bytes().starts_with(b".") {
@@ -486,7 +513,14 @@ impl Scanner<'_> {
                     continue;
                 };
                 if is_link(&meta) || (!meta.is_dir() && !meta.is_file()) {
-                    self.catalog.skipped += 1;
+                    self.skipped(
+                        relative,
+                        if is_link(&meta) {
+                            "Link not followed"
+                        } else {
+                            "Special file"
+                        },
+                    );
                     continue;
                 }
                 #[cfg(target_os = "macos")]
@@ -511,6 +545,10 @@ impl Scanner<'_> {
                 {
                     (entry.finder_tags, entry.finder_color) =
                         crate::platform::finder_tags(&path).unwrap_or_default();
+                    if options.finder_comments {
+                        entry.finder_comment =
+                            crate::platform::finder_comment(&path).unwrap_or_default();
+                    }
                 }
                 if options.checksums && meta.is_file() {
                     match checksums::hash(&path, &meta, self.cancel) {
@@ -607,11 +645,11 @@ impl Scanner<'_> {
         // ZIPs may contain directory records in addition to children with implied parents.
         let added = self.db.prepare_cached(
             "INSERT INTO staged(path,folder,archived,size,modified,nanos,created,thumbnail,miniature,details,
-                file_key,checksum,finder_tags,finder_color)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO NOTHING"
+                file_key,checksum,finder_tags,finder_color,finder_comment)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO NOTHING"
         )?.execute(params![encode(relative),entry.folder,entry.archived,entry.size,entry.modified,
                             entry.nanos,entry.created,entry.thumbnail,entry.miniature.as_ref().map(Miniature::bytes),entry.details,entry.key,
-                            entry.checksum,entry.finder_tags,entry.finder_color])?;
+                            entry.checksum,entry.finder_tags,entry.finder_color,entry.finder_comment])?;
         if added != 0 {
             self.catalog.count += 1;
             if !entry.archived {
@@ -659,7 +697,9 @@ impl Scanner<'_> {
                     .components()
                     .any(|c| !matches!(c, Component::Normal(_)))
             {
-                self.catalog.skipped += 1;
+                // Report the archive itself. Avoid storing untrusted member
+                // paths that failed normalization or size checks.
+                self.skipped(relative, "Unsupported ZIP member");
                 continue;
             }
             let mut subpath = relative.to_owned();

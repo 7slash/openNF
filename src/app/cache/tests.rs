@@ -91,6 +91,61 @@ fn jumps_throttle_even_cached_images_without_starving_visible_rows() {
     assert!(large.admit(&mut image_entry(512), 1).is_none());
 }
 
+#[test]
+fn intermediate_grid_uploads_preserve_the_byte_and_full_texture_limits() {
+    let mut uploads = Uploads {
+        rapid_grid: true,
+        ..Default::default()
+    };
+    for _ in 0..TRANSIT_LIMIT {
+        assert!(uploads.admit(&mut image_entry(96), 1).is_some());
+    }
+    assert!(uploads.bytes <= UPLOAD_BYTES);
+    assert!(uploads.admit(&mut image_entry(96), 1).is_none());
+    let mut uploads = Uploads {
+        rapid_grid: true,
+        ..Default::default()
+    };
+    for _ in 0..UPLOAD_LIMIT {
+        assert!(uploads.admit(&mut image_entry(176), 2).is_some());
+    }
+    assert!(uploads.admit(&mut image_entry(176), 2).is_none());
+}
+
+#[cfg(feature = "visual-test")]
+#[gpui::test]
+fn rapid_grid_waits_for_a_display_tick_and_then_restores_normal_detail(
+    cx: &mut gpui::TestAppContext,
+) {
+    struct Grid(Entity<Previews>, Pixels);
+    impl gpui::Render for Grid {
+        fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.0.update(cx, |cache, cx| {
+                cache.begin_frame();
+                cache.look_ahead((0..170, 17), self.1, px(154.), |_| None, w, cx);
+            });
+            gpui::div()
+        }
+    }
+    let cache = cx.update(Previews::new);
+    let (view, cx) = cx.add_window_view(|_, _| Grid(cache.clone(), px(0.)));
+    view.update(cx, |grid, cx| {
+        grid.1 = px(-360.);
+        cx.notify();
+    });
+    cx.update(|w, cx| {
+        for _ in 0..2 {
+            w.refresh();
+            w.draw(cx).clear(cx);
+            assert!(cache.read(cx).uploads.rapid_grid);
+        }
+        w.simulate_next_frame(cx);
+        w.draw(cx).clear(cx);
+        assert!(!cache.read(cx).uploads.rapid_grid);
+        assert_eq!(cache.read(cx).rapid_ahead, 0);
+    });
+}
+
 struct Fixture(PathBuf);
 
 impl Fixture {

@@ -122,6 +122,58 @@ fn switch_modes_and_search_without_invoking_shortcuts(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn multiline_notes_survive_editing_search_and_reload(cx: &mut TestAppContext) {
+    let (home, view, cx) = workspace(cx);
+    cx.simulate_resize(size(px(870.), px(560.)));
+    view.update_in(cx, |s, w, cx| s.command(Cmd::Edit, w, cx));
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("Review 📷");
+    cx.simulate_keystrokes("shift-enter");
+    let modifier = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+            "Copper\r\nPrint\nKeep two".into(),
+        ))
+    });
+    cx.simulate_keystrokes(&format!("{modifier}-v"));
+    let note = "Review 📷\nCopper\nPrint\nKeep two";
+    view.read_with(cx, |s, cx| {
+        assert!(matches!(s.dialog, Some(Dialog::Annotate(_))));
+        assert_eq!(s.note.read(cx).text(), note);
+    });
+    cx.simulate_keystrokes(&format!("up shift-up {modifier}-c"));
+    assert!(
+        cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap())
+            .contains("Print")
+    );
+    cx.simulate_input("P");
+    cx.simulate_keystrokes(&format!("{modifier}-z enter"));
+    cx.run_until_parked();
+    view.update_in(cx, |s, w, cx| {
+        assert_eq!(s.current().unwrap().note, note);
+        s.command(Cmd::Search("note:copper".into()), w, cx);
+        assert_eq!(s.results.len(), 1);
+        s.command(Cmd::Edit, w, cx);
+        assert_eq!(s.note.read(cx).text(), note);
+    });
+    cx.simulate_input("Review");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(
+        Library::open(&home.0.join("db"))
+            .unwrap()
+            .items()
+            .unwrap()
+            .iter()
+            .any(|item| item.note == note && item.tags == "Review")
+    );
+}
+
+#[gpui::test]
 fn annotate_selected_item_and_reopen_offline(cx: &mut TestAppContext) {
     let (home, view, cx) = workspace(cx);
     cx.simulate_keystrokes("end f 4");
@@ -277,13 +329,104 @@ fn export_is_scoped_to_results_and_never_overwrites_a_file(cx: &mut TestAppConte
     view.update_in(cx, |s, w, cx| s.command(Cmd::Search("alpha".into()), w, cx));
     view.read_with(cx, |s, _| {
         assert_eq!(
-            super::jobs::write_csv(&file, &s.index, &s.results).unwrap(),
+            super::export::write_csv(&file, &s.index, &s.results).unwrap(),
             1
         );
-        assert!(super::jobs::write_csv(&file, &s.index, &[]).is_err());
+        assert!(super::export::write_csv(&file, &s.index, &[]).is_err());
     });
     let text = fs::read_to_string(file).unwrap();
     assert!(text.contains("alpha.txt") && !text.contains("first.txt"));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn moving_up_and_jumping_to_an_ancestor_preserve_the_child(cx: &mut TestAppContext) {
+    use super::Scope;
+    let (home, view, cx) = workspace(cx);
+    for path in ["A", "Zed/A", "Zed/Work/Review"] {
+        fs::create_dir_all(home.0.join("source").join(path)).unwrap();
+    }
+    view.update_in(cx, |s, w, cx| s.command(Cmd::Refresh, w, cx));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.simulate_resize(size(px(870.), px(560.)));
+    view.update_in(cx, |s, w, cx| {
+        s.command(
+            Cmd::Scope(Scope::Folder(1, "Zed/Work/Review".into())),
+            w,
+            cx,
+        );
+        s.command(Cmd::Up, w, cx);
+        assert_eq!(s.current().unwrap().path, PathBuf::from("Zed/Work/Review"));
+        s.command(Cmd::Up, w, cx);
+        assert_eq!(s.current().unwrap().path, PathBuf::from("Zed/Work"));
+        s.command(Cmd::Back, w, cx);
+    });
+    cx.run_until_parked();
+    for selector in ["scope-title", "ancestor-1"] {
+        let hit = cx.debug_bounds(selector).expect(selector).center();
+        cx.simulate_click(hit, Modifiers::none());
+        cx.run_until_parked();
+    }
+    view.read_with(cx, |s, _| {
+        assert_eq!(s.loc.scope, Scope::Folder(1, PathBuf::new()));
+        assert_eq!(s.current().unwrap().path, PathBuf::from("Zed"));
+    });
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn choosing_drives_keeps_checked_items_outside_the_filter(cx: &mut TestAppContext) {
+    use super::{Scope, library::Card, searches::Action};
+    let (home, view, cx) = workspace(cx);
+    let sources = (2..=6)
+        .map(|n| {
+            let path = home.0.join(format!("drive-{n}"));
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("proof"), "x").unwrap();
+            path
+        })
+        .collect::<Vec<_>>();
+    view.update(cx, |s, cx| s.scan(sources, Default::default(), cx));
+    cx.run_until_parked();
+    cx.simulate_resize(size(px(870.), px(560.)));
+    view.update_in(cx, |s, w, cx| {
+        for id in [2, 5] {
+            s.prefs.tree.cards.insert(
+                id,
+                Card {
+                    folder: "Film".into(),
+                    location: "Cabinet 12".into(),
+                    ..Card::default()
+                },
+            );
+        }
+        s.command(Cmd::Scope(Scope::Folder(1, PathBuf::new())), w, cx);
+        s.command(Cmd::Searches(Action::Choose), w, cx);
+    });
+    cx.simulate_input("cabinet FiLm");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("scope-0").is_none());
+    assert!(cx.debug_bounds("scope-1").is_some());
+    assert!(cx.debug_bounds("scope-4").is_some());
+    let select = cx.debug_bounds("toggle-shown").unwrap().center();
+    cx.simulate_click(select, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert_eq!(s.loc.scope, Scope::Catalogs(vec![1, 2, 5]));
+        assert_eq!(s.results.len(), 4);
+    });
+    view.update_in(cx, |s, w, cx| {
+        s.command(Cmd::Show(Dialog::Remove(2)), w, cx);
+        s.command(Cmd::Remove, w, cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |s, _| {
+        assert_eq!(s.loc.scope, Scope::Catalogs(vec![1, 5]));
+        assert_eq!(s.results.len(), 3);
+    });
 }
 
 const PRIMARY: &str = if cfg!(target_os = "macos") {
@@ -351,6 +494,36 @@ fn bulk_changes_preserve_notes_and_round_trip_through_history(cx: &mut TestAppCo
     );
     cx.simulate_keystrokes("escape");
     view.read_with(cx, |s, _| assert_eq!(s.selection_count(), 1));
+}
+
+#[gpui::test]
+fn copy_details_includes_drive_and_collection_for_each_selected_item(cx: &mut TestAppContext) {
+    use super::selection::CopyFormat;
+    let (_home, view, cx) = workspace(cx);
+    cx.simulate_keystrokes(&format!("{PRIMARY}-a {PRIMARY}-shift-n"));
+    cx.simulate_input("Client proofs");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    for count in [1, 2] {
+        view.update_in(cx, |s, w, cx| {
+            s.prefs.tree.cards.entry(1).or_default().location = "Shelf 22".into();
+            s.command(Cmd::Scope(super::Scope::All), w, cx);
+            if count == 2 {
+                s.command(Cmd::SelectAll, w, cx);
+            }
+            s.command(Cmd::CopyAs(CopyFormat::Details), w, cx);
+        });
+        cx.run_until_parked();
+        let text = cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+        for detail in [
+            "Availability: Online",
+            "Last scan:",
+            "Physical location: Shelf 22",
+            "Collections: Client proofs",
+        ] {
+            assert_eq!(text.matches(detail).count(), count, "{text}");
+        }
+    }
 }
 
 #[gpui::test]
@@ -600,4 +773,43 @@ fn sidebar_sections_persist_and_coexist_with_saved_searches(cx: &mut TestAppCont
         assert_eq!(p.get("sections"), "15");
         assert_eq!(p.saved.len(), 1);
     }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn field_context_menu_cut_undo_and_escape_keep_the_editor_open(cx: &mut TestAppContext) {
+    let (_home, view, cx) = workspace(cx);
+    view.update_in(cx, |s, w, cx| s.command(Cmd::Edit, w, cx));
+    cx.simulate_input("Review, Café");
+    cx.simulate_keystrokes(&format!("{PRIMARY}-a"));
+    let tags = cx.debug_bounds("field-Tags").unwrap().center();
+    cx.simulate_mouse_down(tags, gpui::MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(tags, gpui::MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+    let cut = cx.debug_bounds("text-Cut").unwrap().center();
+    cx.simulate_click(cut, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard().unwrap().text().unwrap(),
+        "Review, Café"
+    );
+    view.read_with(cx, |s, cx| {
+        assert!(matches!(s.dialog, Some(Dialog::Annotate(_))));
+        assert_eq!(s.tag.read(cx).text(), "");
+    });
+    cx.simulate_keystrokes("shift-f10 enter");
+    cx.run_until_parked();
+    view.read_with(cx, |s, cx| {
+        assert!(matches!(s.dialog, Some(Dialog::Annotate(_))));
+        assert_eq!(s.tag.read(cx).text(), "Review, Café");
+        assert!(!s.history.can_undo());
+    });
+    cx.simulate_keystrokes("shift-f10 escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("text-Paste").is_none());
+    view.read_with(cx, |s, _| {
+        assert!(matches!(s.dialog, Some(Dialog::Annotate(_))))
+    });
+    cx.simulate_keystrokes("escape");
+    view.read_with(cx, |s, _| assert!(s.dialog.is_none()));
 }

@@ -1,9 +1,11 @@
-//! A single-line field for search and catalog annotations.
+//! Search, plain text fields and wrapped, editable catalog notes.
+mod layout;
+mod menu;
 use gpui::{
     Action, App, Bounds, ClipboardItem, ElementInputHandler, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, KeyBinding, MenuItem, MouseButton, MouseDownEvent, MouseMoveEvent,
-    OsAction, Pixels, Point, Role, ShapedLine, SharedString, Task, TextAlign, TextRun,
-    UTF16Selection, Window, canvas, div, fill, point, prelude::*, px, rgb, size,
+    OsAction, Pixels, Point, Role, ShapedLine, Task, TextAlign, TextRun, UTF16Selection, Window,
+    canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 use std::{collections::VecDeque, ops::Range, time::Duration};
 use unicode_segmentation::UnicodeSegmentation;
@@ -23,6 +25,8 @@ enum Destination {
     NextWord,
     Start,
     End,
+    DocumentStart,
+    DocumentEnd,
 }
 
 #[derive(Action, Clone, Copy, Debug, PartialEq)]
@@ -34,6 +38,8 @@ enum FieldKey {
     Copy,
     Cut,
     Paste,
+    ContextMenu,
+    NewLine,
     Undo,
     Redo,
     Submit,
@@ -77,6 +83,8 @@ pub fn bind(cx: &mut App) {
         ("delete", Delete(Right)),
         ("enter", Submit),
         ("escape", Cancel),
+        ("shift-f10", ContextMenu),
+        ("shift-enter", NewLine),
         (shortcut("cmd-x", "ctrl-x"), Cut),
         (shortcut("cmd-v", "ctrl-v"), Paste),
         (
@@ -107,15 +115,21 @@ pub fn bind(cx: &mut App) {
         bindings.extend([
             ("cmd-left", Move(Start, false)),
             ("cmd-right", Move(End, false)),
-            ("cmd-up", Move(Start, false)),
-            ("cmd-down", Move(End, false)),
+            ("cmd-up", Move(DocumentStart, false)),
+            ("cmd-down", Move(DocumentEnd, false)),
             ("cmd-shift-left", Move(Start, true)),
             ("cmd-shift-right", Move(End, true)),
-            ("cmd-shift-up", Move(Start, true)),
-            ("cmd-shift-down", Move(End, true)),
+            ("cmd-shift-up", Move(DocumentStart, true)),
+            ("cmd-shift-down", Move(DocumentEnd, true)),
             ("cmd-backspace", Delete(Start)),
         ]);
     } else {
+        bindings.extend([
+            ("ctrl-home", Move(DocumentStart, false)),
+            ("ctrl-end", Move(DocumentEnd, false)),
+            ("ctrl-shift-home", Move(DocumentStart, true)),
+            ("ctrl-shift-end", Move(DocumentEnd, true)),
+        ]);
         cx.bind_keys([KeyBinding::new("ctrl-y", RedoEdit, None)]);
     }
     cx.bind_keys(
@@ -180,8 +194,10 @@ impl Line {
                 .unicode_word_indices()
                 .next()
                 .map_or(self.text.len(), |(i, word)| self.caret + i + word.len()),
-            Start => 0,
-            End => self.text.len(),
+            Start => before.rfind('\n').map_or(0, |i| i + 1),
+            End => after.find('\n').map_or(self.text.len(), |i| self.caret + i),
+            DocumentStart => 0,
+            DocumentEnd => self.text.len(),
         }
     }
 
@@ -198,15 +214,20 @@ impl Line {
 pub struct TextField {
     focus: FocusHandle,
     placeholder: &'static str,
+    label: &'static str,
     line: Line,
     marked: Option<Range<usize>>,
     undo: VecDeque<Line>,
     redo: Vec<Line>,
     dragging: bool,
     scroll: Pixels,
-    layout: Option<(ShapedLine, Point<Pixels>)>,
+    layout: Option<layout::Layout>,
+    multiline: bool,
+    reveal: bool,
+    preferred_x: Option<Pixels>,
     blink: Option<Task<()>>,
     show_caret: bool,
+    menu: Option<menu::Menu>,
 }
 
 impl EventEmitter<Edit> for TextField {}
@@ -222,6 +243,7 @@ impl TextField {
         Self {
             focus: cx.focus_handle().tab_stop(true),
             placeholder,
+            label: placeholder,
             line: Line::default(),
             marked: None,
             undo: VecDeque::new(),
@@ -229,9 +251,31 @@ impl TextField {
             dragging: false,
             scroll: px(0.),
             layout: None,
+            multiline: false,
+            reveal: true,
+            preferred_x: None,
             blink: None,
             show_caret: true,
+            menu: None,
         }
+    }
+
+    pub(crate) fn set_multiline(&mut self, enabled: bool) {
+        self.multiline = enabled;
+    }
+
+    fn normalize(&self, text: &str) -> String {
+        if self.multiline {
+            text.replace("\r\n", "\n")
+                .replace(['\r', '\u{2028}', '\u{2029}'], "\n")
+                .replace('\t', " ")
+        } else {
+            single_line(text)
+        }
+    }
+
+    pub fn set_label(&mut self, label: &'static str) {
+        self.label = label;
     }
 
     pub fn text(&self) -> &str {
@@ -245,7 +289,7 @@ impl TextField {
     }
 
     pub fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
-        let text = single_line(&text);
+        let text = self.normalize(&text);
         self.line = Line {
             anchor: text.len(),
             caret: text.len(),
@@ -255,17 +299,31 @@ impl TextField {
         self.redo.clear();
         self.marked = None;
         self.dragging = false;
+        self.menu = None;
         self.layout = None;
         self.scroll = px(0.);
+        self.reveal = true;
+        self.preferred_x = None;
         self.blink = None;
         self.show_caret = true;
         cx.notify();
     }
 
+    /// Choosing a suggestion is an edit. Keep the previous text and caret in
+    /// the field's undo history, just like a typed or pasted change.
+    pub fn replace(&mut self, value: &str, window: &Window, cx: &mut Context<Self>) {
+        let end = self.text().encode_utf16().count();
+        self.insert(Some(0..end), value, false, None, window, cx);
+    }
+
     fn refresh(&mut self, changed: bool, window: &Window, cx: &mut Context<Self>) {
         self.blink = None;
         self.show_caret = true;
+        self.menu = None;
+        self.preferred_x = None;
+        self.reveal = true;
         if changed {
+            self.layout = None;
             window.notify_text_input_changed(&self.focus);
             cx.emit(Edit::Changed);
         } else {
@@ -294,7 +352,7 @@ impl TextField {
             .map(|r| byte_range(self.text(), r))
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.line.range());
-        let insert = single_line(text);
+        let insert = self.normalize(text);
         let changed = self.text()[bytes.clone()] != insert;
         if changed {
             self.redo.clear();
@@ -317,6 +375,9 @@ impl TextField {
 
     fn key(&mut self, action: &FieldKey, window: &mut Window, cx: &mut Context<Self>) {
         use FieldKey::*;
+        if self.menu_key(*action, window, cx) {
+            return;
+        }
         let range = self.line.range();
         match *action {
             Move(dest, extend) => {
@@ -369,34 +430,11 @@ impl TextField {
                     self.refresh(changed, window, cx);
                 }
             }
+            ContextMenu => unreachable!(),
+            NewLine if self.multiline => self.replace_text_in_range(None, "\n", window, cx),
+            NewLine => cx.propagate(),
             Submit => cx.emit(Edit::Submit),
             Cancel => cx.emit(Edit::Cancel),
-        }
-    }
-
-    fn index_at(&self, position: Point<Pixels>) -> usize {
-        let Some((line, origin)) = &self.layout else {
-            return 0;
-        };
-        let x = position.x - origin.x;
-        if self.text().is_empty() || x <= px(0.) {
-            return 0;
-        }
-        let Some(index) = line.index_for_x(x) else {
-            return self.text().len();
-        };
-        let Some((start, cluster)) = self
-            .text()
-            .grapheme_indices(true)
-            .find(|(i, g)| i + g.len() > index)
-        else {
-            return self.text().len();
-        };
-        let end = start + cluster.len();
-        if x < (line.x_for_index(start) + line.x_for_index(end)) / 2. {
-            start
-        } else {
-            end
         }
     }
 
@@ -417,68 +455,6 @@ impl TextField {
         };
         self.select(anchor, caret, window, cx);
         cx.stop_propagation();
-    }
-
-    fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let focused = self.focus.is_focused(window);
-        window.handle_input(
-            &self.focus,
-            ElementInputHandler::new(bounds, cx.entity()),
-            cx,
-        );
-        let empty = self.text().is_empty();
-        let text: SharedString = if empty {
-            self.placeholder.into()
-        } else {
-            self.line.text.clone().into()
-        };
-        let run = TextRun {
-            len: text.len(),
-            font: window.text_style().font(),
-            color: rgb(if empty { 0x8a8f99 } else { 0xe4e6ea }).into(),
-            ..Default::default()
-        };
-        let line = window.text_system().shape_line(text, px(13.), &[run], None);
-        let x = line.x_for_index(self.line.caret);
-        let width = (bounds.size.width - px(2.)).max(px(0.));
-        self.scroll = if focused && !empty {
-            self.scroll
-                .min(line.width() - width)
-                .min(x)
-                .max(x - width)
-                .max(px(0.))
-        } else {
-            px(0.)
-        };
-        let origin = bounds.origin - point(self.scroll, px(0.));
-        let rect = |range: Range<usize>, top: f32, h: f32| {
-            let a = line.x_for_index(range.start);
-            let b = line.x_for_index(range.end);
-            Bounds::new(
-                origin + point(a.min(b), px(top)),
-                size((b - a).abs().max(px(1.)), px(h)),
-            )
-        };
-        if focused && self.line.caret != self.line.anchor {
-            window.paint_quad(fill(rect(self.line.range(), 2., 18.), rgb(0x36567c)));
-        }
-        let _ = line.paint(
-            origin,
-            bounds.size.height,
-            TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
-        if focused {
-            if let Some(marked) = &self.marked {
-                window.paint_quad(fill(rect(marked.clone(), 19., 1.), rgb(0xa8cfff)));
-            }
-            if self.show_caret && self.line.caret == self.line.anchor {
-                window.paint_quad(fill(rect(self.line.range(), 3., 16.), rgb(0xe4e6ea)));
-            }
-        }
-        self.layout = Some((line, origin));
     }
 }
 
@@ -504,17 +480,24 @@ impl Render for TextField {
                 });
             }));
         }
+        if !self.focus.is_focused(window) {
+            self.menu = None;
+        }
         let field = cx.entity();
         div()
             .id("text-field")
-            .role(Role::TextInput)
-            .aria_label(self.placeholder)
+            .role(if self.multiline {
+                Role::MultilineTextInput
+            } else {
+                Role::TextInput
+            })
+            .aria_label(self.label)
             .aria_value(self.line.text.clone())
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .w_full()
             .min_w_0()
-            .h(px(22.))
+            .h(self.height())
             .overflow_hidden()
             .cursor_text()
             .on_action(cx.listener(Self::key))
@@ -524,6 +507,11 @@ impl Render for TextField {
             )
             .on_action(cx.listener(|s, _: &UndoEdit, w, cx| s.key(&FieldKey::Undo, w, cx)))
             .on_action(cx.listener(|s, _: &RedoEdit, w, cx| s.key(&FieldKey::Redo, w, cx)))
+            .on_key_down(cx.listener(Self::navigation))
+            .when(self.multiline, |e| {
+                e.on_scroll(cx.listener(Self::scroll_notes))
+            })
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::show_menu))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::click))
             .on_mouse_up(
                 MouseButton::Left,
@@ -552,6 +540,7 @@ impl Render for TextField {
                 )
                 .size_full(),
             )
+            .when_some(self.menu, |e, menu| e.child(self.popup(menu, cx)))
     }
 }
 
@@ -631,13 +620,8 @@ impl EntityInputHandler for TextField {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let (line, origin) = self.layout.as_ref()?;
         let range = byte_range(self.text(), units);
-        let x = |i| (origin.x + line.x_for_index(i)).clamp(bounds.left(), bounds.right());
-        Some(Bounds::from_corners(
-            point(x(range.start), bounds.top()),
-            point(x(range.end), bounds.bottom()),
-        ))
+        Some(self.layout.as_ref()?.bounds(range, bounds))
     }
 
     fn character_index_for_point(
@@ -717,6 +701,19 @@ mod tests {
             field.key(&FieldKey::Undo, window, cx);
             assert_eq!(field.text(), "🌊 sea");
         });
+    }
+
+    #[test]
+    fn note_navigation_distinguishes_this_line_from_the_entire_note() {
+        let line = Line {
+            text: "First\n📷 Sea\nLast".into(),
+            caret: "First\n📷".len(),
+            ..Line::default()
+        };
+        assert_eq!(line.destination(Destination::Start), "First\n".len());
+        assert_eq!(line.destination(Destination::End), "First\n📷 Sea".len());
+        assert_eq!(line.destination(Destination::DocumentStart), 0);
+        assert_eq!(line.destination(Destination::DocumentEnd), line.text.len());
     }
 
     #[test]

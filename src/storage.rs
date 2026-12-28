@@ -1,4 +1,5 @@
 //! Keep the location pointer outside the data being transferred.
+pub(crate) mod backup;
 use anyhow::{Context, Result, ensure};
 use opennf::engine::{decode, encode};
 use rusqlite::{Connection, MAIN_DB, OpenFlags, backup::NO_PROGRESS};
@@ -10,6 +11,7 @@ use std::{
 pub struct Storage {
     pub active: PathBuf,
     pub pending: Option<PathBuf>,
+    pub restoring: bool,
     pub error: Option<String>,
     location: Option<Connection>,
 }
@@ -21,6 +23,7 @@ impl Storage {
                 active: dir.into(),
                 location: None,
                 pending: None,
+                restoring: false,
                 error: None,
             });
         }
@@ -31,7 +34,8 @@ impl Storage {
         fs::create_dir_all(base)?;
         let mut db = Connection::open(base.join("location.sqlite3"))?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS location(id INTEGER PRIMARY KEY, active BLOB, pending BLOB);
-            INSERT OR IGNORE INTO location(id) VALUES(1);")?;
+            INSERT OR IGNORE INTO location(id) VALUES(1);
+            CREATE TABLE IF NOT EXISTS prepared_restore(id INTEGER PRIMARY KEY, marker TEXT NOT NULL);")?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (active, pending): (Option<Vec<u8>>, Option<Vec<u8>>) =
             tx.query_row("SELECT active,pending FROM location WHERE id=1", [], |r| {
@@ -53,7 +57,17 @@ impl Storage {
         let mut error = None;
         if let Some(bytes) = pending {
             let dest = decode(bytes);
-            match copy_library(&active, &dest) {
+            let marker: Option<String> = tx.query_row(
+                "SELECT (SELECT marker FROM prepared_restore WHERE id=1)",
+                [],
+                |r| r.get(0),
+            )?;
+            let result = if let Some(marker) = marker {
+                backup::check_restored(&dest, &marker)
+            } else {
+                copy_library(&active, &dest)
+            };
+            match result {
                 Ok(()) => {
                     tx.execute("UPDATE location SET active=? WHERE id=1", [encode(&dest)])?;
                     active = dest;
@@ -65,12 +79,14 @@ impl Storage {
                 }
             }
             tx.execute("UPDATE location SET pending=NULL WHERE id=1", [])?;
+            tx.execute("DELETE FROM prepared_restore", [])?;
         }
         tx.commit()?;
         Ok(Self {
             active,
             location: Some(db),
             pending: None,
+            restoring: false,
             error,
         })
     }
@@ -80,18 +96,33 @@ impl Storage {
     }
 
     pub fn schedule(&mut self, path: Option<&Path>) -> Result<()> {
-        let db = self
-            .location
-            .as_ref()
-            .context("OPENNF_DATA_DIR controls storage.")?;
         let dest = path.map(Path::canonicalize).transpose()?;
         if let Some(dir) = &dest {
             validate(&self.active, dir)?;
         }
-        db.execute(
+        self.queue(dest, None)
+    }
+
+    pub(crate) fn restore(&mut self, prepared: &backup::Snapshot) -> Result<()> {
+        self.queue(Some(prepared.path.clone()), Some(prepared.marker()))
+    }
+
+    fn queue(&mut self, dest: Option<PathBuf>, marker: Option<String>) -> Result<()> {
+        let tx = self
+            .location
+            .as_mut()
+            .context("OPENNF_DATA_DIR controls storage.")?
+            .transaction()?;
+        tx.execute("DELETE FROM prepared_restore", [])?;
+        if let Some(stamp) = &marker {
+            tx.execute("INSERT INTO prepared_restore VALUES(1, ?)", [stamp])?;
+        }
+        tx.execute(
             "UPDATE location SET pending=? WHERE id=1",
             [dest.as_deref().map(encode)],
         )?;
+        tx.commit()?;
+        self.restoring = marker.is_some();
         self.pending = dest;
         Ok(())
     }
@@ -114,7 +145,7 @@ fn validate(source: &Path, dest: &Path) -> Result<()> {
     for root in query.query_map([], |row| row.get::<_, Vec<u8>>(0))? {
         let root = decode(root?);
         ensure!(
-            !dest.starts_with(root.canonicalize().unwrap_or(root)),
+            !dest.starts_with(&root),
             "Choose a folder outside your catalog sources."
         );
     }

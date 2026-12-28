@@ -33,6 +33,11 @@ const QUEUE_LIMIT: usize = 32;
 // Allow a row to finish in two frames, still bounding large texture bursts.
 const UPLOAD_LIMIT: usize = 12;
 const UPLOAD_BYTES: usize = 2 * 1024 * 1024;
+// During a fast grid jump, 96 px previews fit several rows in the same byte
+// budget. Keep the ordinary caps for full-size textures and slower gestures.
+const TRANSIT_LEVEL: usize = 1;
+const TRANSIT_LIMIT: usize = 56;
+const TRANSIT_QUEUE: usize = 64;
 const CACHE_LIMIT: usize = 384;
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const AHEAD_BYTES: usize = 8 * 1024 * 1024;
@@ -76,6 +81,7 @@ struct Uploads {
     count: usize,
     bytes: usize,
     deferred: bool,
+    rapid_grid: bool,
 }
 
 impl Uploads {
@@ -87,7 +93,12 @@ impl Uploads {
         if entry.painted == 0 || entry.painted + 1 < frame {
             let bytes = image_bytes(image);
             // A single full-size gallery image may exceed the byte budget.
-            if self.count >= UPLOAD_LIMIT || (self.count > 0 && self.bytes + bytes > UPLOAD_BYTES) {
+            let limit = if self.rapid_grid && bytes <= (EDGES[TRANSIT_LEVEL] as usize).pow(2) * 4 {
+                TRANSIT_LIMIT
+            } else {
+                UPLOAD_LIMIT
+            };
+            if self.count >= limit || (self.count > 0 && self.bytes + bytes > UPLOAD_BYTES) {
                 self.deferred = true;
                 return None;
             }
@@ -110,8 +121,10 @@ pub(super) struct Previews {
     pending: Vec<(Demand, Key)>,
     running: HashMap<Key, (u64, Demand)>,
     previous_offset: Pixels,
+    rapid_ahead: usize,
     backwards: bool,
     notified: bool,
+    completions: usize,
     uploads: Uploads,
     next_row: Vec<Key>,
     #[cfg(all(feature = "visual-test", target_os = "macos"))]
@@ -119,13 +132,25 @@ pub(super) struct Previews {
     #[cfg(all(feature = "visual-test", target_os = "macos"))]
     blurred: usize,
     #[cfg(all(feature = "visual-test", target_os = "macos"))]
+    intermediate: usize,
+    #[cfg(all(feature = "visual-test", target_os = "macos"))]
     started: usize,
 }
 
 impl Previews {
     #[cfg(all(feature = "visual-test", target_os = "macos"))]
-    pub(super) fn stats(&self) -> (usize, usize, usize) {
-        (self.unresolved, self.blurred, self.started)
+    pub(super) fn stats(&self) -> (usize, usize, usize, usize) {
+        (
+            self.unresolved,
+            self.blurred,
+            self.started,
+            self.intermediate,
+        )
+    }
+
+    #[cfg(all(feature = "visual-test", target_os = "macos"))]
+    pub(super) fn draw_count(&self) -> u64 {
+        self.frame
     }
 
     pub(super) fn begin_frame(&mut self) {
@@ -134,6 +159,7 @@ impl Previews {
         self.pending.clear();
         self.next_row.clear();
         self.notified = false;
+        self.completions = 0;
         self.uploads = Uploads::default();
     }
 
@@ -169,15 +195,41 @@ impl Previews {
 
     pub(super) fn get(
         &mut self,
-        (path, miniature): (&Path, Option<&Miniature>),
+        source: (&Path, Option<&Miniature>),
         bounds: Bounds<Pixels>,
         w: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Preview> {
-        let level = level_for(bounds.size.width.max(bounds.size.height), w.scale_factor());
+        self.image_for(source, bounds, false, w, cx)
+    }
+
+    fn image_for(
+        &mut self,
+        (path, miniature): (&Path, Option<&Miniature>),
+        bounds: Bounds<Pixels>,
+        grid: bool,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Preview> {
+        let target = level_for(bounds.size.width.max(bounds.size.height), w.scale_factor());
+        let level = if grid
+            && self.uploads.rapid_grid
+            && target > TRANSIT_LEVEL
+            && !self.ready[target]
+                .get(path)
+                .is_some_and(|e| e.painted != 0 && e.painted + 1 >= self.frame)
+        {
+            TRANSIT_LEVEL
+        } else {
+            target
+        };
         if let Some(entry) = self.ready[level].get_mut(path) {
             let deferred = self.uploads.deferred;
             if let Some(image) = self.uploads.admit(entry, self.frame) {
+                #[cfg(all(feature = "visual-test", target_os = "macos"))]
+                {
+                    self.intermediate += usize::from(level < target);
+                }
                 return Some(Preview::Full(image));
             }
             if !deferred && self.uploads.deferred {
@@ -190,7 +242,7 @@ impl Previews {
 
         // A size or view change can leave an already resident version. Keep
         // using it until the requested level is ready, without another upload.
-        for entries in self.ready.iter_mut().rev() {
+        for (_alternate, entries) in self.ready.iter_mut().enumerate().rev() {
             if let Some(entry) = entries.get_mut(path)
                 && entry.painted != 0
                 && entry.painted + 1 >= self.frame
@@ -198,6 +250,10 @@ impl Previews {
             {
                 entry.seen = self.frame;
                 entry.painted = self.frame;
+                #[cfg(all(feature = "visual-test", target_os = "macos"))]
+                {
+                    self.intermediate += usize::from(_alternate < target);
+                }
                 return Some(Preview::Full(image.clone()));
             }
         }
@@ -243,17 +299,53 @@ impl Previews {
         w: &Window,
         cx: &mut Context<Self>,
     ) {
+        let distance = f32::from(offset - self.previous_offset).abs();
         if offset != self.previous_offset {
             self.backwards = offset < px(0.) && offset > self.previous_offset;
             self.previous_offset = offset;
         }
-        let level = level_for(w.pixel_snap(edge), w.scale_factor());
+        let mut level = level_for(w.pixel_snap(edge), w.scale_factor());
+        let mut queue_limit = QUEUE_LIMIT;
+        let mut ahead = 2 * columns;
+        // Estimate arrivals per display tick. Decode completions may cause
+        // additional paints before that tick, even while the gesture continues.
+        let incoming = distance * columns as f32 / (f32::from(edge) * 0.71 + 64.);
+        if columns > 1
+            && level > TRANSIT_LEVEL
+            && distance >= 100.
+            && incoming > UPLOAD_LIMIT as f32
+            && incoming < visible.len() as f32
+        {
+            if self.rapid_ahead == 0 {
+                let cache = cx.weak_entity();
+                let view = w.current_view();
+                w.on_next_frame(move |_, cx| {
+                    let _ = cache.update(cx, |s, cx| {
+                        s.rapid_ahead = 0;
+                        App::notify(cx, view);
+                    });
+                });
+            }
+            self.rapid_ahead = (incoming.ceil() as usize)
+                .saturating_add(columns)
+                .min(TRANSIT_QUEUE);
+        } else if distance > 0. || columns <= 1 {
+            // A reversal, a slower step or a full viewport jump can occur
+            // before the scheduled tick. Let that new position take priority.
+            self.rapid_ahead = 0;
+        }
+        if columns > 1 && self.rapid_ahead != 0 && level > TRANSIT_LEVEL {
+            self.uploads.rapid_grid = true;
+            level = TRANSIT_LEVEL;
+            queue_limit = TRANSIT_QUEUE;
+            ahead = ahead.max(self.rapid_ahead);
+        }
         // Include the edge row of a grid. Its labels or padding can enter
         // the viewport before the images, especially on a direction change.
         // Visible paints promote requests and take first claim on uploads.
         let edge_row = if columns > 1 { columns } else { 0 };
-        let count = (2 * columns)
-            .clamp(12, QUEUE_LIMIT)
+        let count = ahead
+            .clamp(12, queue_limit)
             .min(AHEAD_BYTES / (4 * (EDGES[level] as usize).pow(2)));
         for n in 0..edge_row + count {
             let i = if self.backwards {
@@ -355,9 +447,14 @@ impl Previews {
             self.pending.remove(i);
         }
         let i = self.pending.partition_point(|&(d, _)| d <= demand);
-        if i < QUEUE_LIMIT {
+        let limit = if self.uploads.rapid_grid {
+            TRANSIT_QUEUE
+        } else {
+            QUEUE_LIMIT
+        };
+        if i < limit {
             self.pending.insert(i, (demand, key));
-            self.pending.truncate(QUEUE_LIMIT);
+            self.pending.truncate(limit);
         }
     }
 
@@ -392,9 +489,17 @@ impl Previews {
                         && frame == cache.frame
                     {
                         cache.remember(key, image, cx);
-                        if demand != Demand::Ahead && !cache.notified {
-                            cache.notified = true;
-                            App::notify(cx, view);
+                        // A rapid grid already has a redraw scheduled. In a
+                        // stationary view, group nearby completions while
+                        // visible work is still waiting to be dispatched.
+                        if demand != Demand::Ahead && !cache.notified && cache.rapid_ahead == 0 {
+                            cache.completions += 1;
+                            if cache.completions >= WORKERS * 2
+                                || !matches!(cache.pending.first(), Some((Demand::Visible(_), _)))
+                            {
+                                cache.notified = true;
+                                App::notify(cx, view);
+                            }
                         }
                     }
                     cache.pump(view, cx);
@@ -490,13 +595,15 @@ pub(super) fn paint(
     cache: &Entity<Previews>,
     source: (&Path, Option<&Miniature>),
     bounds: Bounds<Pixels>,
+    grid: bool,
     w: &mut Window,
     cx: &mut App,
 ) -> bool {
     if bounds.is_empty() || !w.content_mask().bounds.intersects(&bounds) {
         return true;
     }
-    let Some(image) = cache.update(cx, |cache, cx| cache.get(source, bounds, w, cx)) else {
+    let Some(image) = cache.update(cx, |cache, cx| cache.image_for(source, bounds, grid, w, cx))
+    else {
         return false;
     };
     image.paint(bounds, ObjectFit::Contain, w)
@@ -514,7 +621,7 @@ pub(super) fn thumbnail(
     canvas(
         |_, _, _| (),
         move |bounds, _, w, cx| {
-            if !paint(&cache, (&path, miniature.as_ref()), bounds, w, cx) {
+            if !paint(&cache, (&path, miniature.as_ref()), bounds, false, w, cx) {
                 let icon_bounds =
                     Bounds::centered_at(bounds.center(), size(px(icon_size), px(icon_size)));
                 let _ = w.paint_svg(

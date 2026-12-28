@@ -2,6 +2,10 @@
 //! each of which requires all its terms. Quoted operators are literal words.
 use super::{Index, ext, tags};
 use chrono::{Local, NaiveDate, TimeZone};
+use std::{
+    collections::HashSet,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 pub fn finder_label(color: u8) -> &'static str {
     match color {
@@ -81,6 +85,39 @@ impl Expression {
         self.0.is_empty()
     }
 
+    /// Resolve names once per query. Only an explicit "unfiled" query needs
+    /// the union of memberships, and it can be canceled while building it.
+    pub(super) fn prepare(&mut self, index: &Index, cancel: &AtomicBool) -> Option<()> {
+        for predicate in self.0.iter_mut().flatten() {
+            match predicate {
+                Predicate::Group(group) => group.prepare(index, cancel)?,
+                Predicate::Term(t) if t.field == "collection" => {
+                    t.collection = index
+                        .collections
+                        .iter()
+                        .position(|c| c.name.to_lowercase() == t.value);
+                }
+                Predicate::Term(t) if t.field == "is" && t.value == "unfiled" => {
+                    let mut filed = HashSet::new();
+                    for (n, id) in index
+                        .collections
+                        .iter()
+                        .flat_map(|c| &c.members)
+                        .enumerate()
+                    {
+                        if n.is_multiple_of(256) && cancel.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        filed.insert(*id);
+                    }
+                    t.filed = Some(filed);
+                }
+                _ => {}
+            }
+        }
+        Some(())
+    }
+
     pub(super) fn uses_availability(&self) -> bool {
         self.0.iter().flatten().any(|p| match p {
             Predicate::Term(t) => {
@@ -108,6 +145,8 @@ struct Term {
     exclude: bool,
     day: Option<i64>,
     range: Option<std::ops::RangeInclusive<u64>>,
+    collection: Option<usize>,
+    filed: Option<HashSet<i64>>,
 }
 
 /// Preserve quoted phrases and their spelling for editing a saved or live query.
@@ -203,6 +242,7 @@ impl Term {
                         | "ext"
                         | "path"
                         | "catalog"
+                        | "collection"
                         | "tag"
                         | "note"
                         | "rating"
@@ -211,6 +251,7 @@ impl Term {
                         | "after"
                         | "is"
                         | "finder"
+                        | "comment"
                         | "label"
                         | "color"
                         | "hash"
@@ -270,6 +311,8 @@ impl Term {
             exclude,
             day,
             range,
+            collection: None,
+            filed: None,
         })
     }
 
@@ -296,7 +339,7 @@ fn day_number(day: NaiveDate) -> u64 {
 }
 
 // Accept seconds as well as the m:ss or h:mm:ss displayed by the inspector.
-fn parse_duration(value: &str) -> Option<u64> {
+pub fn parse_duration(value: &str) -> Option<u64> {
     let mut segments = value.split(':').rev().peekable();
     let mut seconds: u64 = 0;
     for unit in [1u64, 60, 3600] {
@@ -366,6 +409,9 @@ impl Index {
             "ext" => ext(item).eq_ignore_ascii_case(value.trim_start_matches('.')),
             "path" => has(&item.path.to_string_lossy()),
             "catalog" => self.source(item.catalog_id).is_some_and(|c| has(&c.name)),
+            "collection" => term
+                .collection
+                .is_some_and(|n| self.collections[n].members.contains(&item.id)),
             "label" | "color" => {
                 finder_label(item.finder_color).eq_ignore_ascii_case(value)
                     || (item.finder_color == 1 && value == "grey")
@@ -387,6 +433,7 @@ impl Index {
                 }
             }),
             "note" => has(&item.note),
+            "comment" => has(&item.finder_comment),
             "rating" => term.contains(u64::from(item.rating)),
             "size" => term.contains(item.size),
             "created" | "modified" => {
@@ -414,16 +461,31 @@ impl Index {
                 "offline" => !self.online.contains(&item.catalog_id),
                 "favorite" => item.favorite,
                 "untagged" => tags(&item.tags).next().is_none(),
+                "tagged" => tags(&item.tags).next().is_some(),
+                "note" => !item.note.trim().is_empty(),
+                "unfiled" => term
+                    .filed
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(&item.id)),
+                "preview" => item.thumbnail.is_some(),
+                "unpreviewed" => item.kind != super::Kind::Folder && item.thumbnail.is_none(),
                 "archived" => item.archived,
                 "duplicate" => self.copies.contains(&idx),
                 "verified" => self.verified.contains(&idx),
-                "hashed" => item.checksum.is_some(),
+                "hashed" => item.checksum.as_deref().is_some_and(|h| !h.is_empty()),
+                "unmatched" => {
+                    !item.archived
+                        && item.kind != super::Kind::Folder
+                        && item.checksum.as_deref().is_some_and(|h| !h.is_empty())
+                        && !self.verified.contains(&idx)
+                }
                 _ => false,
             },
             "" => {
                 self.names[idx].contains(value)
                     || has(&item.tags)
                     || has(&item.finder_tags)
+                    || (!item.finder_comment.is_empty() && has(&item.finder_comment))
                     || has(&item.note)
                     || has(&item.details)
                     || has(&item.path.to_string_lossy())
