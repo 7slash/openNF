@@ -1,42 +1,6 @@
 use super::*;
+use context::{menu, option};
 
-fn option(
-    title: &'static str,
-    key: &'static str,
-    cmd: Cmd,
-    checked: bool,
-    cx: &Cx,
-) -> Stateful<Div> {
-    row()
-        .id(title)
-        .w_full()
-        .gap(px(9.))
-        .px(px(9.))
-        .h(px(29.))
-        .rounded(px(5.))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(0x393c46)))
-        .on_click(click(cmd, cx))
-        .child(
-            glyph(key, 15., if checked { ACCENT } else { SOFT })
-                .when(key == "check" && !checked, |e| e.opacity(0.)),
-        )
-        .child(label(title, 12.5, if checked { ACCENT } else { TEXT }).flex_1())
-        .when(checked && key != "check", |e| {
-            e.child(glyph("check", 14., ACCENT))
-        })
-}
-fn menu() -> Div {
-    col()
-        .w(px(231.))
-        .p(px(5.))
-        .bg(rgb(0x292b32))
-        .border_1()
-        .border_color(rgb(0x42444f))
-        .shadow_lg()
-        .rounded(px(9.))
-        .occlude()
-}
 pub(super) fn body(text: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(13.))
@@ -88,25 +52,69 @@ pub(super) fn actions(title: &'static str, cmd: Cmd, cx: &Cx) -> Div {
         )
         .child(
             action(button("confirm", title, "", true), title)
-                .when(matches!(cmd, Cmd::Remove | Cmd::DeleteCollection), |e| {
-                    e.bg(rgb(0xb2434d)).border_color(rgb(0xc94d5c))
-                })
+                .when(
+                    matches!(
+                        cmd,
+                        Cmd::Remove
+                            | Cmd::DeleteCollection
+                            | Cmd::Searches(searches::Action::Delete(_))
+                    ) || matches!(title, "Clear Notes" | "Remove Tag" | "Remove Folder"),
+                    |e| e.bg(rgb(0xb2434d)).border_color(rgb(0xc94d5c)),
+                )
                 .on_click(click(cmd, cx)),
         )
 }
-pub(super) fn field(title: &'static str, field: &Entity<TextField>) -> Div {
-    col().gap(px(7.)).child(bold(title, 12., SOFT)).child(
+#[derive(IntoElement)]
+struct FieldBox(&'static str, Entity<TextField>);
+
+impl RenderOnce for FieldBox {
+    fn render(self, w: &mut Window, cx: &mut App) -> impl IntoElement {
+        // Shared fields take on a different purpose in each sheet.
+        self.1.update(cx, |field, _| field.set_label(self.0));
+        let focus = self.1.focus_handle(cx);
         row()
+            .id(self.0)
+            .debug_selector(move || format!("field-{}", self.0))
             .w_full()
-            .h(px(36.))
+            .h(self.1.read(cx).height() + px(14.))
             .px(px(9.))
             .rounded(px(6.))
             .bg(rgb(BASE))
             .border_1()
-            .border_color(rgb(0x474955))
-            .child(field.clone()),
-    )
+            .border_color(rgb(if focus.is_focused(w) {
+                ACCENT
+            } else {
+                0x474955
+            }))
+            .cursor_text()
+            .on_click(move |_, w, cx| focus.focus(w, cx))
+            .child(self.1)
+    }
 }
+
+pub(super) fn field(title: &'static str, field: &Entity<TextField>) -> Div {
+    col()
+        .gap(px(6.))
+        .child(bold(title, 12., SOFT))
+        .child(FieldBox(title, field.clone()))
+}
+pub(super) fn note_field(title: &'static str, input: &Entity<TextField>) -> Div {
+    let hint = if cfg!(target_os = "macos") {
+        "Shift + Return for a new line"
+    } else {
+        "Shift + Enter for a new line"
+    };
+    col()
+        .gap(px(6.))
+        .child(
+            row()
+                .justify_between()
+                .child(bold(title, 12., SOFT))
+                .child(label(hint, 11.5, FAINT)),
+        )
+        .child(FieldBox(title, input.clone()))
+}
+
 fn check(
     title: &'static str,
     hint: &'static str,
@@ -160,14 +168,26 @@ impl Workspace {
         let existing = self.index.sources.iter().find(|s| paths.contains(&s.root));
         let updating = existing.is_some();
         let batch = paths.len() > 1;
-        let hint = if opts.checksums && opts.auto_refresh {
-            "Each refresh on mount will replace the saved checksum baseline."
-        } else if batch {
-            "All selected folders will use these options, including exclusions."
+        let had_checksums = self
+            .index
+            .sources
+            .iter()
+            .any(|s| s.options.checksums && paths.contains(&s.root));
+        let hint = if batch {
+            "All folders will use the settings and exclusions shown above."
         } else if updating {
-            "Refresh updates this snapshot and its checksum baseline."
+            "Refresh replaces the snapshot. Originals stay in place."
         } else {
             "The catalog stays on this computer. Original files stay in place."
+        };
+        let checksum_hint = if !opts.checksums && had_checksums {
+            "Refreshing will remove previously saved checksums."
+        } else if opts.checksums && opts.auto_refresh {
+            "Each refresh on mount replaces the checksum baseline."
+        } else if opts.checksums && had_checksums {
+            "This replaces saved checksums. Verify first to check for changes."
+        } else {
+            "Read file contents for duplicate matching and integrity checks."
         };
         let source = row()
             .bg(rgb(PANEL))
@@ -246,34 +266,66 @@ impl Workspace {
             .when(opts.previews, |panel| {
                 panel.child(div().pl(px(28.)).child(settings::preview_sizes(opts, cx)))
             })
-            .child(check(
-                "Browse ZIP contents",
-                "Index names and sizes without extracting files.",
-                opts.archives,
-                |o| o.archives = !o.archives,
-                cx,
-            ))
-            .child(check(
-                "Include hidden files",
-                "Also scan hidden folders and dotfiles.",
-                opts.hidden,
-                |o| o.hidden = !o.hidden,
-                cx,
-            ))
-            .child(check(
-                "SHA-256 checksums",
-                "Read file contents for duplicate matching and integrity checks.",
-                opts.checksums,
-                |o| o.checksums = !o.checksums,
-                cx,
-            ))
-            .child(check(
-                "Refresh on mount",
-                "Automatically rescan recognized drives while openNF is running.",
-                opts.auto_refresh,
-                |o| o.auto_refresh = !o.auto_refresh,
-                cx,
-            ))
+            .child(
+                row()
+                    .gap(px(14.))
+                    .child(
+                        check(
+                            "Browse ZIP contents",
+                            "Index entries without extracting.",
+                            opts.archives,
+                            |o| o.archives = !o.archives,
+                            cx,
+                        )
+                        .flex_1(),
+                    )
+                    .child(
+                        check(
+                            "Include hidden files",
+                            "Scan hidden folders and dotfiles.",
+                            opts.hidden,
+                            |o| o.hidden = !o.hidden,
+                            cx,
+                        )
+                        .flex_1(),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(px(14.))
+                    .when(cfg!(target_os = "macos"), |pair| {
+                        pair.child(
+                            check(
+                                "Finder comments",
+                                "Save file comments for search.",
+                                opts.finder_comments,
+                                |o| o.finder_comments = !o.finder_comments,
+                                cx,
+                            )
+                            .flex_1(),
+                        )
+                    })
+                    .child(
+                        check(
+                            "Refresh on mount",
+                            "Rescan when a drive returns.",
+                            opts.auto_refresh,
+                            |o| o.auto_refresh = !o.auto_refresh,
+                            cx,
+                        )
+                        .flex_1(),
+                    ),
+            )
+            .child(
+                check(
+                    "SHA-256 checksums",
+                    checksum_hint,
+                    opts.checksums,
+                    |o| o.checksums = !o.checksums,
+                    cx,
+                )
+                .when(had_checksums, |e| e.bg(rgb(0x393331)).rounded(px(5.))),
+            )
             .child(field(
                 "Exclude names or paths   ·   e.g.  *.tmp, Cache, build/*.log",
                 &self.fields[0],
@@ -297,10 +349,10 @@ impl Workspace {
         } else {
             "Ctrl"
         };
-        let group = |title, rows: [(String, &'static str); 7]| {
+        let group = |title, rows: [(String, &'static str); 8]| {
             col()
                 .flex_1()
-                .gap(px(7.))
+                .gap(px(5.))
                 .child(bold(title, 12., SOFT).mb(px(2.)))
                 .children(rows.into_iter().map(|(key, text)| {
                     row()
@@ -313,6 +365,7 @@ impl Workspace {
             "BROWSE",
             [
                 (format!("{key} O"), "Add catalog"),
+                (format!("{key} Shift O"), "Catalog overview"),
                 (format!("{key} F"), "Search"),
                 (format!("{key} Shift F"), "Filters"),
                 (format!("{key} 1 – 5"), "Switch views"),
@@ -335,12 +388,13 @@ impl Workspace {
                 ("Shift Click".into(), "Select a range"),
                 (format!("{key} A"), "Select all"),
                 ("0 – 5 / F".into(), "Rating / Favorite"),
-                (format!("{key} T"), "Edit tags"),
+                (format!("{key} T"), "Edit tags & notes"),
                 (format!("{key} G"), "Collections"),
+                ("Shift F10".into(), "Context menu"),
                 (format!("{key} Shift E"), "Export selection"),
             ],
         );
-        modal("Shortcuts & search",cx).w(px(612.))
+        modal("Shortcuts & search",cx).w(px(612.)).gap(px(12.))
             .child(row().gap(px(20.)).child(browse).child(manage))
             .child(row().gap(px(5.))
                 .child(label(if cfg!(target_os = "macos") { "⌘ Return" } else { "Ctrl Enter" },12.,ACCENT).w(px(108.)))
@@ -357,140 +411,6 @@ impl Workspace {
                 .child(label(format!("{key} Shift P   ·   Find any action by name"),12.,SOFT))
                 .child(button("help-actions","All Actions","actions",false)
                     .on_click(click(Cmd::Show(Dialog::Actions),cx))))
-    }
-
-    fn navigation_menu(&self, more: bool, cx: &Cx) -> Div {
-        let mut panel = menu();
-        if more {
-            panel = panel
-                .child(option("Add catalog…", "plus", Cmd::New, false, cx))
-                .child(option(
-                    "Refresh all online",
-                    "refresh",
-                    Cmd::RefreshAll,
-                    false,
-                    cx,
-                ));
-        }
-        if let Scope::Collection(id) = self.loc.scope {
-            panel = panel
-                .child(option(
-                    "Rename collection…",
-                    "edit",
-                    Cmd::NameCollection(id),
-                    false,
-                    cx,
-                ))
-                .child(option(
-                    "Delete collection…",
-                    "trash",
-                    Cmd::Show(Dialog::DeleteCollection(id)),
-                    false,
-                    cx,
-                ));
-        }
-        if let Some(source) = self.source() {
-            panel = panel
-                .child(option(
-                    "Catalog information…",
-                    "drive",
-                    Cmd::CatalogInfo,
-                    false,
-                    cx,
-                ))
-                .child(option(
-                    "Organize catalog…",
-                    "folder",
-                    Cmd::Library(library::Action::Card),
-                    false,
-                    cx,
-                ))
-                .child(option(
-                    "Verify checksums…",
-                    "search",
-                    Cmd::Verify,
-                    false,
-                    cx,
-                ))
-                .child(option(
-                    "Rename catalog…",
-                    "edit",
-                    Cmd::RenameCatalog,
-                    false,
-                    cx,
-                ))
-                .child(option(
-                    "Reconnect catalog…",
-                    "folder",
-                    Cmd::RelinkCatalog,
-                    false,
-                    cx,
-                ))
-                .child(option(
-                    "Refresh catalog…",
-                    "refresh",
-                    Cmd::Refresh,
-                    false,
-                    cx,
-                ))
-                .child(option(
-                    "Remove catalog…",
-                    "trash",
-                    Cmd::Show(Dialog::Remove(source.id)),
-                    false,
-                    cx,
-                ));
-        }
-        if !more {
-            return panel;
-        }
-        if self.current().is_some() {
-            let multiple = self.selection_count() > 1;
-            panel = panel
-                .child(line())
-                .child(option(
-                    if multiple {
-                        "Edit tags…"
-                    } else {
-                        "Edit tags and note…"
-                    },
-                    "edit",
-                    Cmd::Edit,
-                    false,
-                    cx,
-                ))
-                .child(option(
-                    if multiple { "Copy paths" } else { "Copy path" },
-                    "copy",
-                    Cmd::Copy,
-                    false,
-                    cx,
-                ))
-                .child(option(
-                    "Export results as CSV…",
-                    "export",
-                    Cmd::Export,
-                    false,
-                    cx,
-                ));
-        }
-        panel
-            .child(line())
-            .child(option(
-                "All actions…",
-                "actions",
-                Cmd::Show(Dialog::Actions),
-                false,
-                cx,
-            ))
-            .child(option("Settings…", "settings", Cmd::Settings, false, cx))
-            .child(option(
-                "Shortcuts & search",
-                "help",
-                Cmd::Show(Dialog::Help),
-                false,
-                cx,
-            ))
     }
 
     fn about(&self, cx: &Cx) -> Div {
@@ -542,174 +462,22 @@ impl Workspace {
         ))
     }
 
-    fn batch_tags(&self, remove: bool, cx: &Cx) -> Div {
-        let hint = format!(
-            "Update {} selected items. Other tags and individual notes are preserved.",
-            self.selection_count()
-        );
-        modal("Edit tags", cx)
-            .child(body(hint))
-            .child(
-                row()
-                    .gap(px(6.))
-                    .child(
-                        button("add-tags", "Add tags", "plus", !remove)
-                            .on_click(click(Cmd::BatchTags(false), cx)),
-                    )
-                    .child(
-                        button("remove-tags", "Remove tags", "minus", remove)
-                            .on_click(click(Cmd::BatchTags(true), cx)),
-                    ),
-            )
-            .child(field("Tags", &self.tag))
-            .child(actions("Apply", Cmd::Save, cx))
-    }
-
-    fn item_menu(&self, cx: &Cx) -> Div {
-        let count = self.selection_count();
-        let mut m = menu();
-        if let Some(item) = self.current()
-            && count == 1
-        {
-            if self.index.container(item) || !item.archived {
-                m = m.child(option(
-                    if self.index.container(item) {
-                        "Browse"
-                    } else {
-                        "Open"
-                    },
-                    "open",
-                    Cmd::Open,
-                    false,
-                    cx,
-                ));
-            }
-            if self.presentable(item) {
-                m = m.child(option(
-                    "Full Screen Gallery",
-                    "fullscreen",
-                    Cmd::FullScreenGallery,
-                    false,
-                    cx,
-                ));
-            }
-            if !item.archived {
-                if cfg!(target_os = "macos") {
-                    m = m
-                        .child(option("Quick Look", "gallery", Cmd::QuickLook, false, cx))
-                        .child(option("Open With…", "open", Cmd::OpenWith, false, cx))
-                        .child(option(
-                            "Finder tags and color…",
-                            "tag",
-                            Cmd::FinderTags,
-                            false,
-                            cx,
-                        ));
-                }
-                m = m.child(option("Reveal original", "folder", Cmd::Reveal, false, cx));
-            }
-            m = m.child(option("Show in catalog", "drive", Cmd::Locate, false, cx));
-        } else {
-            m = m.child(
-                bold(format!("{count} items selected"), 12., SOFT)
-                    .px(px(9.))
-                    .py(px(7.)),
-            );
-        }
-        m = m
-            .child(line())
-            .child(option(
-                if count > 1 {
-                    "Edit tags…"
-                } else {
-                    "Edit tags and note…"
-                },
-                "edit",
-                Cmd::Edit,
-                false,
-                cx,
-            ))
-            .child(option(
-                if count == 1 && self.current().is_some_and(|i| i.favorite) {
-                    "Remove from favorites"
-                } else if count > 1 {
-                    "Toggle favorites"
-                } else {
-                    "Mark as favorite"
-                },
-                "heart",
-                Cmd::Favorite,
-                false,
-                cx,
-            ))
-            .child(option(
-                "Add to collection…",
-                "collection",
-                Cmd::Organize,
-                false,
-                cx,
-            ));
-        if let Scope::Collection(id) = self.loc.scope {
-            m = m.child(option(
-                "Remove from collection",
-                "minus",
-                Cmd::Membership(id, false),
-                false,
-                cx,
-            ));
-        }
-        let mut ratings = row().px(px(8.)).py(px(4.)).gap(px(3.));
-        for i in 1..=5u8 {
-            let on = count == 1 && self.current().is_some_and(|item| item.rating >= i);
-            ratings = ratings.child(
-                icon_btn(
-                    ("pick-rating", i as usize),
-                    if on { "rated" } else { "star" },
-                    format!("Rate {i}"),
-                    on,
-                )
-                .on_click(click(Cmd::Rate(i), cx)),
-            );
-        }
-        m.child(
-            ratings.child(
-                icon_btn("clear-rating", "close", "Clear rating", false)
-                    .on_click(click(Cmd::Rate(0), cx)),
-            ),
-        )
-        .child(line())
-        .child(option(
-            if count > 1 { "Copy paths" } else { "Copy path" },
-            "copy",
-            Cmd::Copy,
-            false,
-            cx,
-        ))
-        .child(option(
-            "Export selection as CSV…",
-            "export",
-            Cmd::ExportSelection,
-            false,
-            cx,
-        ))
-    }
-
-    pub(super) fn overlay(&self, d: Dialog, right: f32, cx: &Cx) -> Div {
+    pub(super) fn overlay(&self, d: Dialog, right: f32, top: f32, cx: &Cx) -> Div {
         let popup = matches!(
             d,
             Dialog::Sort
                 | Dialog::Filter
                 | Dialog::More
                 | Dialog::Context(_)
-                | Dialog::Navigation(_)
+                | Dialog::Navigation(..)
         );
-        let anchor = if let Dialog::Context(pos) | Dialog::Navigation(pos) = d {
+        let anchor = if let Dialog::Context(pos) | Dialog::Navigation(pos, _) = d {
             Some(pos)
         } else {
             None
         };
         let x = right
-            + match d {
+            - match d {
                 Dialog::Sort => 74.,
                 Dialog::Filter => 41.,
                 _ => 12.,
@@ -721,8 +489,11 @@ impl Workspace {
             Dialog::Library(panel) => self.library_panel(panel, cx),
             Dialog::Searches(panel) => self.search_panel(panel, cx),
             Dialog::Verification => self.verification_panel(cx),
+            Dialog::ScanReport(report) => self.scan_report_panel(report, cx),
+            Dialog::Copies(review) => self.copies_panel(review, cx),
             Dialog::FinderTags(_, color, _) => self.finder_panel(color, cx),
-            Dialog::CatalogDetails => self.catalog_details(cx),
+            Dialog::CatalogDetails(id) => self.catalog_details(id, cx),
+            Dialog::Overview => self.overview_panel(cx),
             Dialog::Relink(plan) => sources::relink_panel(&plan, cx),
             Dialog::RenameSource(_) => modal("Rename catalog", cx)
                 .child(field("Display name", &self.collection_name))
@@ -735,6 +506,17 @@ impl Workspace {
             Dialog::Settings(section) => self.settings_panel(section, cx),
             Dialog::Context(_) => self.item_menu(cx),
             Dialog::NameCollection(id, include) => self.edit_group(id, include, cx),
+            Dialog::DeleteSearch(id) => {
+                let name = self
+                    .prefs
+                    .saved
+                    .iter()
+                    .find(|q| q.id == id)
+                    .map_or("this search", |s| s.name.as_str());
+                modal("Delete saved search?", cx)
+                    .child(body(format!("Remove “{name}” from your saved searches? The catalog and matching items will stay in place.")))
+                    .child(actions("Delete Search", Cmd::Searches(searches::Action::Delete(id)), cx))
+            }
             Dialog::DeleteCollection(id) => {
                 let name = self
                     .index
@@ -761,11 +543,9 @@ impl Workspace {
                     )
                     .on_click(click(Cmd::NewCollection, cx)),
                 ),
-            Dialog::BatchTags(remove) => self.batch_tags(remove, cx),
-            Dialog::Annotate(_) => modal("Edit tags & notes", cx)
-                .child(field("Tags", &self.tag))
-                .child(field("Note", &self.note))
-                .child(actions("Save", Cmd::Save, cx)),
+            Dialog::BatchTags(remove) => self.edit_panel(Some(remove), cx),
+            Dialog::Annotate(_) => self.edit_panel(None, cx),
+            Dialog::ManageTag(tag, delete) => self.tag_panel(&tag, delete, cx),
             Dialog::Remove(id) => {
                 let name = self
                     .index
@@ -799,8 +579,19 @@ impl Workspace {
                 ))
             }
             Dialog::Filter => self.filter_menu(cx),
-            Dialog::More => self.navigation_menu(true, cx),
-            Dialog::Navigation(_) => self.navigation_menu(false, cx),
+            Dialog::More => self.more_menu(cx),
+            Dialog::Navigation(_, target) => self.navigation_menu(target, cx),
+        };
+        let panel = if popup {
+            div().child(
+                div()
+                    .id("workspace-popup")
+                    .role(Role::Menu)
+                    .tab_group()
+                    .child(panel),
+            )
+        } else {
+            panel
         };
         // A separate backdrop receives outside clicks without allowing them to reach the list.
         col()
@@ -823,10 +614,15 @@ impl Workspace {
                     .snap_to_window_with_margin(px(8.))
                     .child(panel)
                     .into_any_element()
-            } else {
-                panel
-                    .when(popup, |e| e.absolute().right(px(x)).top(px(94.)))
+            } else if popup {
+                anchored()
+                    .anchor(Anchor::TopRight)
+                    .position(point(px(x), px(top)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(panel)
                     .into_any_element()
+            } else {
+                panel.into_any_element()
             })
     }
 }

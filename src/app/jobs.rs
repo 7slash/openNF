@@ -1,12 +1,6 @@
 use super::*;
 use opennf::browser::Matches;
-use std::{
-    cell::Cell,
-    fs::File,
-    io::{BufWriter, Write},
-    sync::Mutex,
-    time::Instant,
-};
+use std::{cell::Cell, sync::Mutex, time::Instant};
 
 // Dropping the GPUI task suppresses publication. The flag also lets a CPU-bound
 // filter or sort already running on a worker stop between batches.
@@ -41,6 +35,9 @@ impl Scan {
 impl Workspace {
     fn show_matches(&mut self, matches: Matches, reveal_selection: bool) {
         self.query = None;
+        self.list.multi_catalog = self.index.sources.len() > 1
+            && !matches!(self.loc.scope, Scope::Folder(..))
+            && !matches!(&self.loc.scope, Scope::Catalogs(ids) if ids.len() == 1);
         self.results = matches.rows;
         self.bytes = matches.bytes;
         self.reset_selection();
@@ -52,6 +49,11 @@ impl Workspace {
 
     pub(super) fn rebuild(&mut self, keep: Option<i64>, cx: &mut Cx) {
         self.query = None;
+        let selection = self
+            .selection
+            .clone()
+            .filter(|_| keep.is_some() && self.pending_child.is_none());
+        let previous_rows = self.results.clone();
         let keep = self.pending_child.take().or(keep);
         let offset = self.pending_offset.take();
         let index = self.index.clone();
@@ -60,10 +62,17 @@ impl Workspace {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let expanded = self.expanded_folders();
-        let search =
-            move || index.query_with_folders(&loc, sort, desc, keep, &stop, expanded.as_deref());
+        let search = move || {
+            let mut order =
+                index.query_with_folders(&loc, sort, desc, keep, &stop, expanded.as_deref())?;
+            let selection = selection
+                .and_then(|selection| selection.remap(&index, &previous_rows, &index, &mut order));
+            Some((order, selection))
+        };
         if self.index.items.len() <= 128 && self.loc.search.len() <= 256 {
-            self.show_matches(search().unwrap(), offset.is_none());
+            let (matches, selection) = search().unwrap();
+            self.show_matches(matches, offset.is_none());
+            self.selection = selection;
             if let Some(offset) = offset {
                 self.set_viewport(offset);
             }
@@ -72,9 +81,10 @@ impl Workspace {
         // Keep the visible rows scrollable while a query over this snapshot runs.
         let job = cx.background_spawn(async move { search() });
         let task = cx.spawn(async move |this, cx| {
-            if let Some(matches) = job.await {
+            if let Some((matches, selection)) = job.await {
                 let _ = this.update(cx, |s, cx| {
                     s.show_matches(matches, offset.is_none());
+                    s.selection = selection;
                     if let Some(offset) = offset {
                         s.set_viewport(offset);
                     }
@@ -161,12 +171,7 @@ impl Workspace {
         let job = cx.background_spawn(async move {
             if let Scope::Folder(id, path) = &mut location.scope
                 && !path.as_os_str().is_empty()
-                && let Some(parent) = path.parent()
-                && let Some(old) = previous
-                    .children(*id, parent)
-                    .iter()
-                    .map(|&row| &previous.items[row])
-                    .find(|item| item.path == *path)
+                && let Some(old) = previous.container_item(*id, path)
                 && let Some(moved) = index.items.iter().find(|item| {
                     item.id == old.id && item.catalog_id == *id && index.container(item)
                 })
@@ -235,6 +240,7 @@ impl Workspace {
                     })
                     .detach();
                 s.prefs.tree.rebuild(&s.index.sources);
+                s.refresh_overview(false, cx);
                 s.show_matches(order, !preserve_scroll);
                 s.selection = selection;
                 s.check_sources(cx);
@@ -313,6 +319,7 @@ impl Workspace {
                 s.mounted(&online);
                 if online != *s.index.online {
                     Arc::make_mut(&mut s.index).online = Arc::new(online);
+                    s.refresh_overview(false, cx);
                     s.reset_photo_failures();
                     if s.loc.uses_availability() {
                         s.rebuild(s.current().map(|i| i.id), cx);
@@ -403,20 +410,20 @@ impl Workspace {
         let initial_offset = self.viewport().offset();
         let initial_selection = self.selection_revision;
         let requested = scans.len();
+        let importing = scans.iter().any(|scan| scan.existing.is_none());
         let job = cx
             .background_executor()
             .spawn_with_priority(Priority::Low, async move {
-                let mut completed = Vec::new();
-                let mut errors = Vec::new();
+                let mut report = scan_report::Report::default();
                 let mut done = 0;
-                let mut offline = 0;
                 for (n, scan) in scans.into_iter().enumerate() {
                     let root = &scan.root;
                     if cancel.load(Ordering::Relaxed) {
-                        break;
+                        report.canceled(root);
+                        continue;
                     }
                     if online_only && scan.existing.as_ref().is_some_and(|c| !c.is_online()) {
-                        offline += 1;
+                        report.offline(root);
                         continue;
                     }
                     let prefix = if requested > 1 {
@@ -453,54 +460,34 @@ impl Workspace {
                     match result {
                         Ok(catalog) => {
                             done += catalog.count;
-                            completed.push(catalog);
+                            report.scanned(&catalog);
                         }
-                        Err(_) if cancel.load(Ordering::Relaxed) => break,
-                        Err(e) => errors.push(format!("{} — {e:#}", root.display())),
+                        Err(_) if cancel.load(Ordering::Relaxed) => report.canceled(root),
+                        Err(error) => report.failed(root, &error),
                     }
                 }
-                (completed, errors, cancel.load(Ordering::Relaxed), offline)
+                report.finish();
+                Arc::new(report)
             });
         cx.spawn(async move |this, cx| {
-            let (completed, errors, cancelled, offline) = job.await;
-            let total = requested - offline;
+            let report = job.await;
             let _ = this.update(cx, |s, cx| {
                 s.progress = None;
                 if s.quit_after_save {
                     s.finish_close(cx);
                     return;
                 }
-                let message = if total == 0 {
-                    "No matching drives are online. Reconnect a source and try again.".into()
-                } else if cancelled && completed.len() < total {
-                    format!(
-                        "Scan canceled. {} of {total} catalogs completed.",
-                        completed.len()
-                    )
-                } else if let Some(first) = errors.first() {
-                    format!("{} of {total} catalogs completed. {first}", completed.len())
-                } else {
-                    let items = completed.iter().map(|c| c.count).sum::<usize>();
-                    let skipped = completed.iter().map(|c| c.skipped).sum::<usize>();
-                    let title = if total == 1 {
-                        completed[0].name.clone()
-                    } else {
-                        format!("{total} catalogs")
-                    };
-                    if completed.iter().any(|s|s.options.auto_refresh && !s.can_auto_refresh()) {
-                        format!("{title}  ·  {items} items cataloged. Drives without persistent IDs need manual refresh.")
-                    } else {
-                        format!("{title}  ·  {items} items cataloged  ·  {skipped} skipped")
-                    }
-                };
-                s.flash(message, cx);
-                if let Some(last) = completed.last() {
+                s.flash(report.message(), cx);
+                let last = report.last_id;
+                s.last_scan = Some(report);
+                if let Some(id) = last {
                     // Completing an import must not interrupt ongoing browsing.
-                    let untouched = !online_only
+                    let untouched = importing
+                        && !online_only
                         && s.loc == initial_location
                         && s.selection_revision == initial_selection
                         && s.viewport().offset() == initial_offset;
-                    s.reload(untouched.then_some(last.id), cx);
+                    s.reload(untouched.then_some(id), cx);
                 }
                 cx.notify();
             });
@@ -570,6 +557,7 @@ impl Workspace {
                 if s.verification.as_ref().is_some_and(|r| r.catalog == id) {
                     s.verification = None;
                 }
+                s.last_scan = None;
                 s.pending_mounts.remove(&id);
                 s.observed_sources.remove(&id);
                 s.prefs.tree.cards.remove(&id);
@@ -580,101 +568,32 @@ impl Workspace {
                 {
                     s.flash(format!("Could not remove catalog notes. {e}"), cx);
                 }
-                s.past.clear();
-                s.next.clear();
-                s.loc = Location::default();
-                s.search
-                    .update(cx, |field, cx| field.set_text(String::new(), cx));
+                let removed = |scope: &mut Scope| match scope {
+                    Scope::Folder(source, _) => *source == id,
+                    Scope::Catalogs(ids) => {
+                        ids.retain(|&source| source != id);
+                        ids.is_empty()
+                    }
+                    _ => false,
+                };
+                s.past
+                    .retain_mut(|visit| !removed(&mut visit.location.scope));
+                s.next
+                    .retain_mut(|visit| !removed(&mut visit.location.scope));
+                if removed(&mut s.loc.scope) {
+                    s.loc = Location::default();
+                    s.search
+                        .update(cx, |field, cx| field.set_text(String::new(), cx));
+                }
                 s.reload(None, cx);
             });
         })
         .detach();
     }
-    pub(super) fn export(&self, cx: &mut Cx) {
-        self.export_rows(self.results.clone(), cx);
-    }
-
-    pub(super) fn export_selection(&self, cx: &mut Cx) {
-        self.export_rows(self.selected_rows(), cx);
-    }
-
-    fn export_rows(&self, rows: Arc<Vec<usize>>, cx: &mut Cx) {
-        let index = self.index.clone();
-        let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        let request = cx.prompt_for_new_path(&home, Some("openNF.csv"));
-        let job = cx.background_spawn(async move {
-            match request.await {
-                Ok(Ok(Some(dest))) => Some(write_csv(&dest, &index, &rows)),
-                Ok(Err(e)) => Some(Err(e)),
-                _ => None,
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            let Some(result) = job.await else {
-                return;
-            };
-            let _ = this.update(cx, |s, cx| match result {
-                Ok(n) => s.flash(format!("Exported {n} items"), cx),
-                Err(e) => s.flash(format!("Export failed. {e}"), cx),
-            });
-        })
-        .detach();
-    }
-}
-fn cell(value: &str) -> String {
-    let guard = if value.trim_start().starts_with(['=', '+', '-', '@']) {
-        "'"
-    } else {
-        ""
-    };
-    format!("\"{guard}{}\"", value.replace('"', "\"\""))
-}
-pub(super) fn write_csv(path: &Path, index: &Index, rows: &[usize]) -> anyhow::Result<usize> {
-    let mut out = BufWriter::new(File::create_new(path)?);
-    writeln!(
-        out,
-        "Catalog,Relative path,Kind,Bytes,Modified,Created,Archived,Rating,Favorite,Tags,Note,Metadata,SHA-256,Finder Tags,Finder Color"
-    )?;
-    let n = rows.len();
-    for &idx in rows {
-        let i = &index.items[idx];
-        let catalog = &index
-            .source(i.catalog_id)
-            .ok_or_else(|| anyhow::anyhow!("Catalog unavailable"))?
-            .name;
-        writeln!(
-            out,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
-            cell(catalog),
-            cell(&i.path.to_string_lossy()),
-            i.kind.label(),
-            i.size,
-            cell(&date(i.modified, true)),
-            cell(&date(i.created, true)),
-            i.archived,
-            i.rating,
-            i.favorite,
-            cell(&i.tags),
-            cell(&i.note),
-            cell(&i.details),
-            cell(i.checksum.as_deref().unwrap_or("")),
-            cell(&i.finder_tags),
-            i.finder_color
-        )?;
-    }
-    out.flush()?;
-    Ok(n)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::cell;
-    #[test]
-    fn escapes_cells_and_formula_prefixes() {
-        assert_eq!(cell("a,\"b\""), "\"a,\"\"b\"\"\"");
-        assert_eq!(cell("=1+1"), "\"'=1+1\"");
-    }
-
     #[cfg(feature = "visual-test")]
     #[gpui::test]
     fn a_replaced_search_stays_scrollable_and_only_publishes_the_newest_results(

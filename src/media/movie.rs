@@ -1,5 +1,5 @@
 //! Read ISO BMFF / QuickTime metadata without loading media payloads.
-//! https://developer.apple.com/documentation/quicktime-file-format/atoms
+//! <https://developer.apple.com/documentation/quicktime-file-format/atoms>
 use super::Details;
 use std::{
     fs::File,

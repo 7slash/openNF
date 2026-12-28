@@ -1,4 +1,5 @@
 use super::*;
+use opennf::engine::Collection;
 
 impl Workspace {
     pub(super) fn collection_command(
@@ -118,23 +119,36 @@ impl Workspace {
             CollectionEdit::Create(_) => format!("Added {count} to “{label}”"),
             CollectionEdit::Rename(..) => format!("Renamed collection to “{label}”"),
             CollectionEdit::Delete(_) => "Collection removed".into(),
-            CollectionEdit::Add(_) => format!("Added selection to “{label}”"),
-            CollectionEdit::Remove(_) => format!("Removed selection from “{label}”"),
+            CollectionEdit::Add(_) if count == 0 => format!("Already in “{label}”"),
+            CollectionEdit::Remove(_) if count == 0 => format!("No selected items in “{label}”"),
+            CollectionEdit::Add(_) => format!("Added {count} to “{label}”"),
+            CollectionEdit::Remove(_) => format!("Removed {count} from “{label}”"),
         };
         self.flash(message, cx);
         match edit {
             CollectionEdit::Delete(_) => {
                 if self.loc.scope == scope {
                     self.apply(Location::default(), cx);
+                } else if !self.loc.search.is_empty() {
+                    self.rebuild(self.current().map(|i| i.id), cx);
                 }
                 self.past.retain(|loc| loc.location.scope != scope);
                 self.next.retain(|loc| loc.location.scope != scope);
             }
-            CollectionEdit::Add(_) | CollectionEdit::Remove(_) if self.loc.scope == scope => {
+            _ if !self.loc.search.is_empty() || self.loc.scope == scope => {
                 self.rebuild(self.current().map(|i| i.id), cx)
             }
             _ => {}
         }
+    }
+
+    pub(super) fn membership_count(&self, collection: &Collection) -> Option<usize> {
+        if self.selection_count() == 1 {
+            return Some(usize::from(
+                collection.members.contains(&self.current()?.id),
+            ));
+        }
+        self.summary()?.memberships.get(&collection.id).copied()
     }
 
     pub(super) fn collection_list(&self, cx: &Cx) -> impl IntoElement {
@@ -146,36 +160,129 @@ impl Workspace {
                     .map(|i| {
                         let collection = &s.index.collections[i];
                         let id = collection.id;
-                        let member = s.selection_count() == 1
-                            && s.current()
-                                .is_some_and(|item| collection.members.contains(&item.id));
+                        let selected = s.selection_count();
+                        let member = s.membership_count(collection);
+                        let status = match member {
+                            None => "Checking…".into(),
+                            Some(1) if selected == 1 => "Included".into(),
+                            Some(0) if selected == 1 => {
+                                format!("{} total", collection.members.len())
+                            }
+                            Some(n) => format!("{n} of {selected} included"),
+                        };
                         row()
                             .h(px(40.))
+                            .w_full()
                             .gap(px(9.))
                             .px(px(8.))
                             .child(glyph("collection", 16., ACCENT))
                             .child(label(collection.name.clone(), 13., TEXT).min_w_0().flex_1())
-                            .child(label(collection.members.len().to_string(), 11.5, FAINT))
-                            .when(!member, |e| {
+                            .child(
+                                label(
+                                    status,
+                                    11.5,
+                                    if member == Some(selected) {
+                                        GOOD
+                                    } else {
+                                        FAINT
+                                    },
+                                )
+                                .flex_none(),
+                            )
+                            .when(member == Some(selected), |e| {
+                                e.child(div().size(px(29.)).flex_none())
+                            })
+                            .when(member.is_some_and(|n| n < selected), |e| {
                                 e.child(
-                                    icon_btn(("add-to", i), "plus", "Add selection", false)
-                                        .on_click(click(Cmd::Membership(id, true), cx)),
+                                    icon_btn(
+                                        ("add-to", i),
+                                        "plus",
+                                        format!("Add to {}", collection.name),
+                                        false,
+                                    )
+                                    .debug_selector(move || format!("add-to-{id}"))
+                                    .on_click(click(Cmd::Membership(id, true), cx)),
                                 )
                             })
-                            .when(member || s.selection_count() > 1, |e| {
+                            .when(member.is_some_and(|n| n > 0), |e| {
                                 e.child(
-                                    icon_btn(("take-out", i), "minus", "Remove selection", false)
-                                        .on_click(click(Cmd::Membership(id, false), cx)),
+                                    icon_btn(
+                                        ("take-out", i),
+                                        "minus",
+                                        format!("Remove from {}", collection.name),
+                                        false,
+                                    )
+                                    .debug_selector(move || format!("take-out-{id}"))
+                                    .on_click(click(Cmd::Membership(id, false), cx)),
                                 )
+                            })
+                            .when(member == Some(0), |e| {
+                                e.child(div().size(px(29.)).flex_none())
                             })
                     })
                     .collect::<Vec<_>>()
             }),
         )
+        .with_decoration(scrollbar::Bar::new(
+            cx,
+            &self.panel_scroll,
+            "collections-scrollbar",
+        ))
         .h(px(self.index.collections.len().min(6) as f32 * 40.))
         .w_full()
         .rounded(px(6.))
         .bg(rgb(PANEL));
-        self.motion.chooser(list)
+        self.motion.chooser(list, &self.panel_scroll)
+    }
+}
+
+#[cfg(all(test, feature = "visual-test"))]
+mod tests {
+    use super::Cmd;
+    #[gpui::test]
+    fn mixed_membership_and_changes_are_counted_once(cx: &mut gpui::TestAppContext) {
+        let (_home, view, cx) = crate::app::tests::workspace(cx);
+        view.update_in(cx, |s, w, cx| s.command(Cmd::NewCollection, w, cx));
+        cx.simulate_input("Prints");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.update_in(cx, |s, w, cx| {
+            s.command(Cmd::SelectAll, w, cx);
+            s.command(Cmd::Organize, w, cx);
+        });
+        cx.run_until_parked();
+        let id = view.read_with(cx, |s, _| {
+            let c = &s.index.collections[0];
+            assert_eq!(s.membership_count(c), Some(1));
+            c.id
+        });
+        if cfg!(debug_assertions) {
+            assert!(cx.debug_bounds("add-to-1").is_some());
+            assert!(cx.debug_bounds("take-out-1").is_some());
+        }
+        view.update_in(cx, |s, w, cx| s.command(Cmd::Membership(id, true), w, cx));
+        cx.run_until_parked();
+        view.update_in(cx, |s, w, cx| {
+            assert!(s.notice.as_ref().unwrap().contains("Added 1"));
+            assert_eq!(s.membership_count(&s.index.collections[0]), Some(2));
+            s.command(Cmd::Organize, w, cx);
+        });
+        cx.run_until_parked();
+        if cfg!(debug_assertions) {
+            assert!(cx.debug_bounds("add-to-1").is_none());
+            assert!(cx.debug_bounds("take-out-1").is_some());
+        }
+        view.update_in(cx, |s, w, cx| s.command(Cmd::Membership(id, false), w, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |s, _| {
+            assert_eq!(s.membership_count(&s.index.collections[0]), Some(0));
+            assert!(
+                opennf::browser::Index::snapshot(&s.lib)
+                    .unwrap()
+                    .collections[0]
+                    .members
+                    .is_empty()
+            );
+        });
     }
 }

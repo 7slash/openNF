@@ -4,7 +4,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -70,6 +70,8 @@ pub struct ScanOptions {
     pub preview_mode: PreviewMode,
     pub archives: bool,
     pub checksums: bool,
+    /// Read file-attached Finder comments on macOS. Off by default.
+    pub finder_comments: bool,
     pub auto_refresh: bool,
     /// One includes only the direct children of the source. None scans every level.
     pub max_depth: Option<usize>,
@@ -83,6 +85,7 @@ impl Default for ScanOptions {
             preview_mode: PreviewMode::default(),
             archives: true,
             checksums: false,
+            finder_comments: false,
             auto_refresh: false,
             max_depth: None,
         }
@@ -100,6 +103,9 @@ pub struct Catalog {
     /// Logical size of files on disk. ZIP members aren't counted a second time.
     pub bytes: u64,
     pub skipped: usize,
+    /// Up to 100 representative relative paths and reasons from the last
+    /// successful scan. Older snapshots may only have the total count.
+    pub skipped_entries: Arc<Vec<(PathBuf, String)>>,
     pub options: ScanOptions,
     pub exclusions: String,
     pub identity: Option<String>,
@@ -133,6 +139,7 @@ pub struct Item {
     pub checksum: Option<String>,
     pub finder_tags: String,
     pub finder_color: u8,
+    pub finder_comment: Box<str>,
 }
 
 impl Library {
@@ -157,6 +164,11 @@ impl Library {
                 catalog_id INTEGER PRIMARY KEY REFERENCES catalogs(id) ON DELETE CASCADE,
                 name TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS scan_issues (
+                catalog_id INTEGER NOT NULL REFERENCES catalogs(id) ON DELETE CASCADE,
+                ordinal INTEGER NOT NULL, path BLOB NOT NULL, reason TEXT NOT NULL,
+                PRIMARY KEY(catalog_id, ordinal)
+             ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 catalog_id INTEGER NOT NULL REFERENCES catalogs(id) ON DELETE CASCADE,
@@ -181,6 +193,7 @@ impl Library {
                     ("preview_version", "INTEGER NOT NULL DEFAULT 0"),
                     ("preview_mode", "INTEGER NOT NULL DEFAULT 640"),
                     ("checksums", "INTEGER NOT NULL DEFAULT 0"),
+                    ("finder_comments", "INTEGER NOT NULL DEFAULT 0"),
                     ("auto_refresh", "INTEGER NOT NULL DEFAULT 0"),
                     ("relinked", "INTEGER NOT NULL DEFAULT 0"),
                     ("exclusions", "TEXT NOT NULL DEFAULT ''"),
@@ -196,6 +209,7 @@ impl Library {
                     ("miniature", "BLOB"),
                     ("checksum", "TEXT"),
                     ("finder_tags", "TEXT NOT NULL DEFAULT ''"),
+                    ("finder_comment", "TEXT NOT NULL DEFAULT ''"),
                     ("finder_color", "INTEGER NOT NULL DEFAULT 0"),
                 ][..],
             ),
@@ -227,7 +241,12 @@ impl Library {
     }
 
     pub fn catalogs(&self) -> Result<Vec<Catalog>> {
-        Self::read_catalogs(&self.connect()?)
+        // Keep each catalog and its skipped-entry report on the same scan.
+        let mut db = self.connect()?;
+        let tx = db.transaction()?;
+        let catalogs = Self::read_catalogs(&tx)?;
+        tx.commit()?;
+        Ok(catalogs)
     }
 
     /// Hold one read transaction so another process cannot publish a scan
@@ -301,7 +320,7 @@ impl Library {
         let mut statement = db.prepare(
             "SELECT id,root,scanned,item_count,bytes,skipped,hidden,previews,archives,max_depth,n.name,
                     checksums,auto_refresh,exclusions,identity,capacity,available,
-                    COUNT(*) OVER (PARTITION BY identity)>1,revision,preview_mode
+                    COUNT(*) OVER (PARTITION BY identity)>1,revision,preview_mode,finder_comments
              FROM catalogs LEFT JOIN catalog_names n ON catalogs.id=n.catalog_id ORDER BY id",
         )?;
         let rows = statement.query_map([], |row| {
@@ -316,6 +335,7 @@ impl Library {
                 count: row.get(3)?,
                 bytes: row.get(4)?,
                 skipped: row.get(5)?,
+                skipped_entries: Arc::default(),
                 options: ScanOptions {
                     hidden: row.get(6)?,
                     previews: row.get(7)?,
@@ -324,6 +344,7 @@ impl Library {
                     max_depth: row.get(9)?,
                     checksums: row.get(11)?,
                     auto_refresh: row.get(12)?,
+                    finder_comments: row.get(20)?,
                 },
                 exclusions: row.get(13)?,
                 identity: row.get(14)?,
@@ -333,7 +354,21 @@ impl Library {
                 revision: row.get(18)?,
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut catalogs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        if catalogs.iter().any(|c| c.skipped > 0) {
+            let mut query = db.prepare(
+                "SELECT catalog_id,path,reason FROM scan_issues ORDER BY catalog_id, ordinal",
+            )?;
+            let mut examples = query.query([])?;
+            while let Some(row) = examples.next()? {
+                let id: i64 = row.get(0)?;
+                if let Ok(n) = catalogs.binary_search_by_key(&id, |c| c.id) {
+                    Arc::make_mut(&mut catalogs[n].skipped_entries)
+                        .push((decode(row.get(1)?), row.get(2)?));
+                }
+            }
+        }
+        Ok(catalogs)
     }
 
     pub fn items(&self) -> Result<Vec<Item>> {
@@ -343,7 +378,7 @@ impl Library {
     fn read_items(&self, db: &Connection) -> Result<Vec<Item>> {
         let mut statement = db.prepare(
             "SELECT id,catalog_id,path,folder,size,modified,created,thumbnail,details,
-                    rating,favorite,tags,note,archived,checksum,finder_tags,finder_color,miniature FROM items",
+                    rating,favorite,tags,note,archived,checksum,finder_tags,finder_color,miniature,finder_comment FROM items",
         )?;
         let rows = statement.query_map([], |row| {
             let path = decode(row.get(2)?);
@@ -373,6 +408,7 @@ impl Library {
                 checksum: row.get(14)?,
                 finder_tags: row.get(15)?,
                 finder_color: row.get(16)?,
+                finder_comment: row.get::<_, String>(18)?.into_boxed_str(),
                 miniature: row
                     .get_ref(17)?
                     .as_blob()
@@ -458,8 +494,9 @@ impl Library {
         Ok(())
     }
 
-    fn thumbnail(&self, name: &str) -> Option<PathBuf> {
-        // Only accept names the scanner generates, even if a database has been tampered with.
+    /// Only use scanner-generated relative names when reading, copying or
+    /// dropping a cached preview referenced by a catalog.
+    pub fn preview_name(name: &str) -> Option<&Path> {
         let (token, index) = name
             .strip_suffix(".jpg")
             .or_else(|| name.strip_suffix(".png"))?
@@ -471,7 +508,11 @@ impl Library {
         {
             return None;
         }
-        Some(self.dir.join("thumbnails").join(name))
+        Some(Path::new(name))
+    }
+
+    fn thumbnail(&self, name: &str) -> Option<PathBuf> {
+        Some(self.dir.join("thumbnails").join(Self::preview_name(name)?))
     }
 
     fn discard_thumbnails(&self, names: Vec<String>) {

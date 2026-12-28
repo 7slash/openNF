@@ -5,7 +5,7 @@
 
 **Find files on drives you’ve unplugged.** Scan a folder, removable drive or mounted network share while it’s connected. openNF saves a searchable catalog on your computer. You can browse previews, read metadata and organize files offline. When you need the original, the inspector shows which drive to reconnect and where to look.
 
-**Version 0.2.4** · [Run from source](#run-from-source) · [User guide](docs/guide.md) · [Search examples](#search-across-drives) · [Keyboard shortcuts](docs/guide.md#keyboard-shortcuts) · [Contributing](#contributing)
+**Version 0.2.4** · [Run from source](#run-from-source) · [User guide](docs/guide.md) · [Search examples](#search-across-drives) · [Keyboard shortcuts](docs/guide.md#keyboard-shortcuts) · [Workflow audit](docs/audit.md) · [Contributing](#contributing)
 
 ![openNF on macOS showing a grid of Nikon NEF photos in the 2026 catalog. The inspector shows a camp stove photo, its camera settings and its location on disk.](docs/workspace.png)
 
@@ -32,17 +32,18 @@ Use `cargo build --locked --release` to build without launching. On macOS, the [
 ## Create your first catalog
 
 1. Choose **Add Catalog** or drop folders onto the window. Each folder or mounted volume gets its own catalog. A batch shares the same scan options.
-2. Click **Start Scan**. By default, openNF scans all levels, skips hidden files and links, saves metadata and previews up to 640 px, and indexes ZIP contents. Checksums and automatic refresh are off.
+2. Click **Start Scan**. By default, openNF scans all levels, skips hidden files and links, saves metadata and previews up to 640 px, and indexes ZIP contents. Checksums, Finder comments and automatic refresh start off.
 3. Once the scan finishes, select a file and mark it as a favorite in the inspector. If you scanned a removable drive, you can now eject it. Choose **All Items** and search for `is:favorite`.
 4. Reconnect the drive to **Open** or **Reveal** the original. Use **Refresh Catalog** to pick up changes or **Refresh All Online** to update all connected sources. If a source moved, [reconnect it at its new location](docs/guide.md#refresh-and-reconnect) before refreshing.
 
-Scans run in the background. You can browse the previous snapshot during a refresh. openNF generates previews in parallel and can reuse them for unchanged files, including files it recognizes after a move.
+Scans run in the background. You can browse the previous snapshot during a refresh. openNF generates previews in parallel and can reuse them for unchanged files, including files it recognizes after a move. Open **Catalog → Last Scan Report** to review completed, skipped, offline and failed sources.
 
 ## Browse and organize offline
 
 - Switch between **Grid**, **List**, **Details**, **Columns** and **Gallery**. In List, expand folders and indexed ZIPs to see what’s inside. Extract archive entries separately to open them.
-- Group catalogs by project and record where you store each drive. Drag the sidebar’s right edge to resize it. openNF remembers the width.
-- Rate, favorite or tag a selection, add notes to individual files and group items from different drives in a collection. Export the results or just the selection as CSV.
+- Group catalogs by project and record where you store each drive. Click the online count in the status bar to search the **Catalog Overview** by name, path, shelf or notes. Sort by last scan, indexed size or free space, or export the filtered inventory.
+- Rate, favorite or tag a selection. [Batch editing](docs/guide.md#organize-files-across-catalogs) lets you add or remove tags and keep, append, replace or clear individual notes. Drag items onto sidebar tags or collections, even when drives are offline. Export the results or just the selection as CSV.
+- Right-click an item or press **Shift + F10** for its actions. Click a folder title to jump to an enclosing folder. The inspector keeps the drive and path available as you scroll through metadata.
 
 **Gallery**, **Columns** and the inspector show the saved preview first. When the source is connected, openNF checks the selected image and loads the original in the background. You can still browse saved previews offline.
 
@@ -67,13 +68,17 @@ Choose **All Items** to search the whole library, or click the magnifier to sele
 | `(ext:mov OR ext:mp4) duration:>=1:30` | MOV or MP4 files at least 90 seconds long |
 | `"lake view" -draft` | The phrase “lake view” without “draft” |
 | `is:offline is:favorite` | Favorites on disconnected drives |
+| `collection:"Client review" is:note` | Items with notes in the named collection |
+| `kind:image is:unpreviewed` | Photos without saved previews |
 | `is:archived name:invoice` | Entries with “invoice” in their names inside indexed archives |
 
-Use **Filter → Metadata** to build a query. Click the bookmark to save the query and its scope. A saved search shows current matches each time you open it. A collection keeps the items you picked. See the [search reference](docs/guide.md#browse-and-search).
+Use **Filter → Search rule** to build a query. Click the bookmark to save the query and its scope. A saved search shows current matches each time you open it. A collection keeps the items you picked. See the [search reference](docs/guide.md#browse-and-search).
 
 ## Duplicates and integrity
 
 **Possible Duplicates** matches names and nonzero sizes. Enable **SHA-256 checksums** when scanning to find differently named copies. **Verified Duplicates** compares saved checksums and sizes, even offline. Neither view deletes files.
+
+Right-click a candidate and choose **Compare Copies**. The comparison distinguishes matching checksums, known differences and name-and-size matches that still need checking. It includes drive locations, paths and availability.
 
 To check the originals against the previous scan, run **Verify Checksums** on the connected drive **before refreshing**. A successful refresh replaces the baseline, or removes it if checksums are off. Leave **Refresh on mount** off if you want to [verify a drive first](docs/guide.md#duplicates-and-integrity).
 
@@ -81,8 +86,8 @@ To check the originals against the previous scan, run **Verify Checksums** on th
 
 - **Keep the library on a local drive.** You can catalog network shares, but the library uses [SQLite’s write-ahead log](https://www.sqlite.org/wal.html), which requires local storage. Choose a drive that stays connected when your sources are offline.
 - **To change the library location**, go to **Settings → Storage → Choose Folder**. Select an empty folder outside your sources and current library. On restart, openNF copies your catalogs, previews and settings there and leaves the old copy in place.
-- **Back up the library and originals separately.** Quit openNF and copy the [whole library directory](docs/guide.md#library-location). The SQLite databases, previews and CSV exports can contain private paths, notes and text excerpts. Keep them out of the repository.
-- **Know which edits affect originals.** Ratings, favorites, tags and notes stay in openNF. On macOS, the separate **Finder Tags and Color** command writes to the original file.
+- **Back up the library and originals separately.** Use **Settings → Storage → Back Up Library** to save catalogs, previews, annotations and settings. [Restore Backup](docs/guide.md#back-up-and-restore) prepares a separate working copy. The databases, previews and CSV exports can contain private paths, notes and text excerpts. Keep them out of the repository.
+- **Know which edits affect originals.** Ratings, favorites, tags and notes stay in openNF. The optional macOS **Finder comments** scan setting is read-only. The separate **Finder Tags and Color** command writes to the original file.
 
 ## Contributing
 

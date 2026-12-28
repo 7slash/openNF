@@ -14,6 +14,8 @@ fn nested_catalog_folders_survive_reopen_move_and_removal(cx: &mut TestAppContex
     cx.simulate_input("Shelf A3");
     cx.simulate_keystrokes("tab");
     cx.simulate_input("Mirror of field drive");
+    cx.simulate_keystrokes("shift-enter");
+    cx.simulate_input("Check before refresh");
     cx.simulate_keystrokes("enter");
     let dir = home.0.join("db");
     let saved = Settings::open(&dir).unwrap();
@@ -21,7 +23,7 @@ fn nested_catalog_folders_survive_reopen_move_and_removal(cx: &mut TestAppContex
     let card = &saved.tree.cards[&id];
     assert_eq!(card.folder, "Clients/2026/Studio");
     assert_eq!(card.location, "Shelf A3");
-    assert_eq!(card.notes, "Mirror of field drive");
+    assert_eq!(card.notes, "Mirror of field drive\nCheck before refresh");
     view.update_in(cx, |s, w, cx| {
         assert_eq!(s.prefs.tree.rows.len(), 4);
         s.command(Cmd::Library(A::Toggle("Clients".into())), w, cx);
@@ -273,9 +275,10 @@ fn preview_drag_and_finder_tags_use_verified_originals(cx: &mut TestAppContext) 
     view.update_in(cx, |s, _, cx| s.check_sources(cx));
     cx.run_until_parked();
     view.read_with(cx, |s, _| {
+        let drag = s.drag_selection(0, s.index.items[s.results[0]].id).unwrap();
         assert!(
-            s.drag_selection(0, s.index.items[s.results[0]].id)
-                .is_none()
+            drag.ids(&std::sync::atomic::AtomicBool::new(false))
+                .is_err()
         );
         assert_eq!(s.results.len(), 1);
     });
@@ -374,6 +377,34 @@ fn refresh_follows_folder_renames_and_never_widens_an_active_search(cx: &mut Tes
         assert_eq!(s.loc.scope, Scope::Folder(1, "B".into()));
         assert!(s.results.is_empty());
         assert_eq!(s.loc.search, "ext:txt");
+    });
+}
+
+#[gpui::test]
+fn partial_saved_scope_counts_only_live_catalogs_and_keeps_the_bookmark(cx: &mut TestAppContext) {
+    let (_home, view, cx) = workspace(cx);
+    view.update_in(cx, |s, w, cx| {
+        let name = s.index.sources[0].name.clone();
+        let location = super::Location {
+            scope: Scope::Catalogs(vec![1, 8, 9]),
+            search: "alpha".into(),
+            recursive: false,
+        };
+        s.prefs.saved.push(searches::Saved {
+            name: "Saved drives".into(),
+            id: 45,
+            location: location.clone(),
+        });
+        s.command(Cmd::Searches(searches::Action::Recall(45)), w, cx);
+        assert_eq!(s.scope_title(&s.loc.scope), name);
+        assert_eq!(s.results.len(), 1);
+        assert_eq!(s.prefs.saved_here(&s.loc).unwrap().id, 45);
+        assert_eq!(s.loc.scope, location.scope);
+        assert!(s.notice.as_ref().unwrap().contains("removed"));
+        s.prefs.saved[0].location.scope = Scope::Tag("No longer used".into());
+        s.command(Cmd::Searches(searches::Action::Recall(45)), w, cx);
+        assert!(s.notice.as_ref().unwrap().contains("missing"));
+        assert_eq!(s.loc.scope, location.scope);
     });
 }
 

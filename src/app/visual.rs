@@ -30,7 +30,12 @@ pub fn render_test(lib: Library, prefs: Settings, output: PathBuf) -> anyhow::Re
     frame(&mut cx)?;
     if let Ok(folder) = std::env::var("OPENNF_TEST_FOLDER") {
         handle.update(&mut cx, |s, _, cx| {
-            s.scan(vec![folder.into()], ScanOptions::default(), cx)
+            let options = ScanOptions {
+                checksums: std::env::var("OPENNF_TEST_CHECKSUMS").as_deref() == Ok("1"),
+                finder_comments: std::env::var("OPENNF_TEST_FINDER_COMMENTS").as_deref() == Ok("1"),
+                ..Default::default()
+            };
+            s.scan(vec![folder.into()], options, cx)
         })?;
         frame(&mut cx)?;
         cx.advance_clock(Duration::from_secs(7));
@@ -63,6 +68,17 @@ pub fn render_test(lib: Library, prefs: Settings, output: PathBuf) -> anyhow::Re
                     s.command(Cmd::CatalogInfo, w, cx);
                 }
             }
+            "overview" => s.command(Cmd::Overview, w, cx),
+            "scan-report" => s.command(
+                Cmd::ScanReport(
+                    s.last_scan
+                        .is_none()
+                        .then(|| s.index.sources.first().map(|c| c.id))
+                        .flatten(),
+                ),
+                w,
+                cx,
+            ),
             "card" => {
                 if let Some(c) = s.index.sources.first() {
                     s.command(Cmd::Scope(Scope::Folder(c.id, PathBuf::new())), w, cx);
@@ -70,15 +86,45 @@ pub fn render_test(lib: Library, prefs: Settings, output: PathBuf) -> anyhow::Re
                 }
             }
             "scope" => s.command(Cmd::Searches(searches::Action::Choose), w, cx),
+            "scope-save" => {
+                s.command(Cmd::Bookmark, w, cx);
+                s.scope_choice.custom = true;
+                cx.notify();
+            }
+            "breadcrumbs" => {
+                if let Some(item) = s
+                    .index
+                    .items
+                    .iter()
+                    .filter(|item| s.index.container(item))
+                    .max_by_key(|item| item.path.components().count())
+                {
+                    let (id, path) = (item.catalog_id, item.path.clone());
+                    s.command(Cmd::Scope(Scope::Folder(id, path.clone())), w, cx);
+                    s.command(
+                        Cmd::Show(Dialog::Navigation(
+                            point(px(340.), px(91.)),
+                            context::Target::Breadcrumb(id, path),
+                        )),
+                        w,
+                        cx,
+                    );
+                }
+            }
             "save" => s.command(Cmd::Bookmark, w, cx),
             "folder" => s.command(Cmd::Library(library::Action::New(String::new())), w, cx),
             "verified" => s.command(Cmd::Scope(Scope::VerifiedCopies), w, cx),
+            "copies" => s.command(Cmd::CompareCopies, w, cx),
             "columns" => {
                 s.command(Cmd::Mode(Mode::List), w, cx);
                 s.list.choosing = true;
                 cx.notify();
             }
             "metadata" => s.command(Cmd::Metadata, w, cx),
+            "rule" => {
+                s.command(Cmd::Show(Dialog::Filter), w, cx);
+                s.command(Cmd::Metadata, w, cx);
+            }
             "folder-more" => {
                 if let Some(c) = s.index.sources.first() {
                     s.command(Cmd::Scope(Scope::Folder(c.id, PathBuf::new())), w, cx);
@@ -87,6 +133,11 @@ pub fn render_test(lib: Library, prefs: Settings, output: PathBuf) -> anyhow::Re
             }
             "filter" => s.command(Cmd::Show(Dialog::Filter), w, cx),
             "settings" => s.command(Cmd::Settings, w, cx),
+            "storage" => s.command(
+                Cmd::Show(Dialog::Settings(settings::Section::Storage)),
+                w,
+                cx,
+            ),
             "browsing" => s.command(
                 Cmd::Show(Dialog::Settings(settings::Section::Browsing)),
                 w,
@@ -104,6 +155,13 @@ pub fn render_test(lib: Library, prefs: Settings, output: PathBuf) -> anyhow::Re
             "context" => s.command(Cmd::Show(Dialog::Context(point(px(400.), px(247.)))), w, cx),
             "help" => s.command(Cmd::Show(Dialog::Help), w, cx),
             "edit" => s.command(Cmd::Edit, w, cx),
+            "append" => {
+                s.command(Cmd::SelectAll, w, cx);
+                s.command(Cmd::Edit, w, cx);
+                s.editor.mode = editor::NoteMode::Append;
+                s.note.focus_handle(cx).focus(w, cx);
+                cx.notify();
+            }
             "scan" => s.configure(vec!["Example".into()], cx),
             "sort" => s.command(Cmd::Show(Dialog::Sort), w, cx),
             _ => {}
@@ -162,7 +220,7 @@ fn measure_scroll(
     let (mode, count, scroll, cache) = handle.update(cx, |s, _, _| {
         (s.mode, s.results.len(), s.viewport(), s.cache.clone())
     })?;
-    let (misses, blurred, decodes) = cache.read_with(cx, |c, _| c.stats());
+    let (misses, blurred, decodes, small) = cache.read_with(cx, |c, _| c.stats());
     cx.update_window(handle.into(), |_, w, _| {
         let viewport = w.viewport_size();
         println!(
@@ -206,14 +264,43 @@ fn measure_scroll(
         moved == frames,
         "Only {moved} of {frames} frames scrolled. Use more files or a smaller delta."
     );
-    let (after, previews, started) = cache.read_with(cx, |c, _| c.stats());
+    let (after, previews, started, scaled) = cache.read_with(cx, |c, _| c.stats());
     println!(
-        "{} placeholder paints, {} blurred previews, {} decodes",
+        "{} placeholder paints, {} blurred previews, {} intermediate previews, {} decodes",
         after - misses,
         previews - blurred,
+        scaled - small,
         started - decodes
     );
     anyhow::ensure!(after == misses, "Missing image content during scrolling");
+    if mode == Mode::Grid && delta.abs() >= 100. {
+        // Keep this outside the timed sample. A rapid jump must converge back
+        // to full-resolution tiles without any further input.
+        let mut stable = 0;
+        let start = cache.read_with(cx, |c, _| c.draw_count());
+        for frame in 1..=40 {
+            let before = cache.read_with(cx, |c, _| c.stats());
+            cx.update_window(handle.into(), |_, w, cx| {
+                w.simulate_next_frame(cx);
+                w.draw(cx).clear(cx);
+            })?;
+            cx.run_until_parked();
+            let end = cache.read_with(cx, |c, _| c.stats());
+            if (before.0, before.1, before.3) == (end.0, end.1, end.3) {
+                stable += 1;
+                if stable == 2 {
+                    let draws = cache.read_with(cx, |c, _| c.draw_count()) - start;
+                    println!(
+                        "Full grid detail confirmed in {frame} simulated ticks ({draws} draws including background work) after stopping"
+                    );
+                    break;
+                }
+            } else {
+                stable = 0;
+            }
+        }
+        anyhow::ensure!(stable == 2, "Grid did not return to full detail");
+    }
     timings.sort_by(f64::total_cmp);
     let p = |percent: usize| timings[(frames * percent).div_ceil(100) - 1];
     let over = |hz: f64| timings.iter().filter(|&&ms| ms > 1000. / hz).count();
@@ -253,7 +340,7 @@ fn measure_coast(
     let mut previous_rate = None;
     let mut speedup = 0.0f64;
     let mut slowdown = 0.0f64;
-    let (misses, blurred, decodes) = cache.read_with(cx, |c, _| c.stats());
+    let (misses, blurred, decodes, small) = cache.read_with(cx, |c, _| c.stats());
     let mut time = 0.;
     let mut first = true;
     while time <= 1.15 {
@@ -322,7 +409,7 @@ fn measure_coast(
         worst = worst.max(begin.elapsed());
         cx.run_until_parked();
     }
-    let (after, previews, started) = cache.read_with(cx, |c, _| c.stats());
+    let (after, previews, started, scaled) = cache.read_with(cx, |c, _| c.stats());
     let travel = f32::from(start - axis(scroll.offset())) * direction;
     let label = if hz == 0 {
         "variable".into()
@@ -330,9 +417,10 @@ fn measure_coast(
         format!("{hz} Hz")
     };
     println!(
-        "{mode:?} coast {label} {pass}: {stalled}/{measured} stationary ticks, {reverse} reversals, {travel:.2} px, max speed increase {speedup:.1} px/s, max drop {slowdown:.1} px/s, {} placeholder paints, {} blurred previews, {} decodes, slowest draw {worst:.2?}",
+        "{mode:?} coast {label} {pass}: {stalled}/{measured} stationary ticks, {reverse} reversals, {travel:.2} px, max speed increase {speedup:.1} px/s, max drop {slowdown:.1} px/s, {} placeholder paints, {} blurred previews, {} intermediate previews, {} decodes, slowest draw {worst:.2?}",
         after - misses,
         previews - blurred,
+        scaled - small,
         started - decodes
     );
     anyhow::ensure!(

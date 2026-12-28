@@ -1394,3 +1394,136 @@ fn miniatures_follow_previews_and_upgrade_offline() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn skipped_examples_follow_the_committed_snapshot_and_are_bounded() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new()?;
+    fs::write(f.root.join("keep.txt"), "indexed")?;
+    for n in 0..105 {
+        symlink(&f.root, f.root.join(format!("link{n}")))?;
+    }
+    let before = f.scan()?;
+    assert_eq!((before.skipped, before.skipped_entries.len()), (105, 100));
+    assert!(
+        before
+            .skipped_entries
+            .iter()
+            .all(|(p, reason)| p.is_relative() && reason == "Link not followed")
+    );
+    let reopened = Library::open(&f.home.join("data"))?;
+    assert_eq!(
+        reopened.catalogs()?[0].skipped_entries,
+        before.skipped_entries
+    );
+    for n in 0..105 {
+        fs::remove_file(f.root.join(format!("link{n}")))?;
+    }
+    assert!(
+        reopened
+            .refresh(&before, &AtomicBool::new(true), |_, _| {})
+            .is_err()
+    );
+    assert_eq!(
+        reopened.catalogs()?[0].skipped_entries,
+        before.skipped_entries
+    );
+    let after = f.scan()?;
+    assert_eq!(after.skipped, 0);
+    assert!(reopened.catalogs()?[0].skipped_entries.is_empty());
+    symlink(&f.root, f.root.join("one"))?;
+    let id = f.scan()?.id;
+    reopened.remove(id)?;
+    assert_eq!(
+        reopened
+            .connect()?
+            .query_row("SELECT count(*) FROM scan_issues", [], |r| r
+                .get::<_, usize>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn finder_comments_are_opt_in_read_only_and_separate_from_local_notes() -> Result<()> {
+    use std::process::Command;
+    let fixture = Fixture::new()?;
+    let path = fixture.root.join("notes.txt");
+    fs::write(&path, "Unchanged contents")?;
+    let plist = fixture.home.join("test.plist");
+    let xml = r#"<plist version="1.0"><string>Front cover 📷
+Proof 3</string></plist>"#;
+    fs::write(&plist, xml)?;
+    let binary = Command::new("/usr/bin/plutil")
+        .args(["-convert", "binary1", "-o", "-"])
+        .arg(&plist)
+        .output()?;
+    assert!(binary.status.success());
+    const KEY: &str = "com.apple.metadata:kMDItemFinderComment";
+    let hex = binary
+        .stdout
+        .iter()
+        .map(|n| format!("{n:02x}"))
+        .collect::<String>();
+    assert!(
+        Command::new("/usr/bin/xattr")
+            .args(["-wx", KEY, &hex])
+            .arg(&path)
+            .status()?
+            .success()
+    );
+    let off = fixture.scan()?;
+    assert!(!off.options.finder_comments);
+    let item = fixture.library.items()?.remove(0);
+    assert!(item.finder_comment.is_empty());
+    fixture
+        .library
+        .annotate(item.id, 4, false, "Proof", "Local note")?;
+    let cancel = AtomicBool::new(false);
+    let opts = ScanOptions {
+        finder_comments: true,
+        ..Default::default()
+    };
+    fixture
+        .library
+        .scan(&fixture.root, opts, &cancel, |_, _| {})?;
+    let reopened = Library::open(&fixture.home.join("data"))?;
+    let catalog = reopened.catalogs()?.remove(0);
+    assert!(catalog.options.finder_comments);
+    let stored = "Front cover 📷\nProof 3";
+    let moved = fixture.root.join("renamed.txt");
+    fs::rename(&path, &moved)?;
+    reopened.refresh(&catalog, &cancel, |_, _| {})?;
+    let offline = fixture.home.join("offline");
+    fs::rename(&fixture.root, &offline)?;
+    let item = reopened.items()?.remove(0);
+    assert_eq!(item.finder_comment.as_ref(), stored);
+    assert_eq!(item.note, "Local note");
+    fs::rename(&offline, &fixture.root)?;
+    fixture.scan()?;
+    let item = fixture.library.items()?.remove(0);
+    assert_eq!(item.note, "Local note");
+    assert!(item.finder_comment.is_empty());
+    assert_eq!(
+        crate::platform::finder_comment(&moved).as_deref(),
+        Some(stored)
+    );
+    assert_eq!(fs::read_to_string(&moved)?, "Unchanged contents");
+    // Unexpected types and invalid property lists never become note text.
+    for value in [
+        "<plist version=\"1.0\"><integer>42</integer></plist>",
+        "<broken>",
+    ] {
+        assert!(
+            Command::new("/usr/bin/xattr")
+                .args(["-w", KEY, value])
+                .arg(&moved)
+                .status()?
+                .success()
+        );
+        assert_eq!(crate::platform::finder_comment(&moved), None);
+    }
+    Ok(())
+}

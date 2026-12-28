@@ -2,6 +2,7 @@
 //! tags and sources. The main viewport must never lay them all out on scroll.
 use super::chrome::nav;
 use super::*;
+use context::{Target, popup};
 
 const MIN_WIDTH: f32 = 180.;
 
@@ -23,6 +24,32 @@ impl Resize {
 }
 
 struct SidebarDrag;
+
+struct CatalogDrag(i64);
+
+type ItemDrag = opennf::platform::FileDrag<selection::DragSelection>;
+
+fn highlight(style: StyleRefinement) -> StyleRefinement {
+    style.bg(rgb(0x334b7a)).border_1().border_color(rgb(ACCENT))
+}
+
+fn folder_target(row: Stateful<Div>, folder: String, cx: &Cx) -> Stateful<Div> {
+    row.drag_over::<CatalogDrag>(|style, _, _, _| highlight(style))
+        .on_drop(cx.listener(move |s, drag: &CatalogDrag, _, cx| {
+            cx.stop_propagation();
+            s.move_catalog(drag.0, &folder, cx);
+        }))
+}
+
+fn drop_target(row: Stateful<Div>, scope: Scope, cx: &Cx) -> Stateful<Div> {
+    row.drag_over::<ItemDrag>(|style, _, _, _| highlight(style))
+        .on_drop(cx.listener(move |s, drag: &ItemDrag, _, cx| {
+            cx.stop_propagation();
+            if let Some(selection) = drag.take_local() {
+                s.organize_drop(selection, &scope, cx);
+            }
+        }))
+}
 
 const KINDS: [Kind; 9] = [
     Kind::Image,
@@ -84,6 +111,9 @@ impl Workspace {
                 .cursor_pointer()
                 .child(glyph(if open { "down" } else { "next" }, 11., FAINT))
                 .child(bold(title, 10.8, 0x969aa9))
+                .when(matches!(group, Group::Catalogs), |row| {
+                    folder_target(row, String::new(), cx)
+                })
                 .on_click(cx.listener(move |s, _, _, cx| {
                     s.collapsed ^= 1 << group as u8;
                     s.prefs.set("sections", &s.collapsed.to_string());
@@ -130,21 +160,6 @@ impl Workspace {
             .into_iter()
             .map(|g| self.group_rows(g))
             .sum::<usize>()
-    }
-    fn nav_popup(
-        &self,
-        scope: Scope,
-        cx: &Cx,
-    ) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
-        cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-            if !matches!((&s.loc.scope,&scope),(Scope::Folder(a,_),Scope::Folder(b,_)) if a==b)
-                && s.loc.scope != scope
-            {
-                s.command(Cmd::Scope(scope.clone()), w, cx);
-            }
-            s.command(Cmd::Show(Dialog::Navigation(e.position)), w, cx);
-            cx.stop_propagation();
-        })
     }
     fn navigation_row(&self, mut n: usize, cx: &Cx) -> AnyElement {
         let data = &self.index;
@@ -245,24 +260,17 @@ impl Workspace {
                         )
                         .child(
                             nav(("catalog-folder", n), "folder", title, ACCENT, false)
+                                .debug_selector(move || format!("folder-{n}"))
                                 .flex_1()
                                 .min_w_0()
                                 .px(px(4.))
                                 .gap(px(6.))
+                                .map(|row| folder_target(row, path.clone(), cx))
                                 .on_click(click(
                                     Cmd::Library(library::Action::Browse(path.clone())),
                                     cx,
                                 ))
-                                .on_mouse_down(
-                                    MouseButton::Right,
-                                    cx.listener(move |s, _, w, cx| {
-                                        s.command(
-                                            Cmd::Library(library::Action::Edit(p.clone())),
-                                            w,
-                                            cx,
-                                        )
-                                    }),
-                                ),
+                                .on_mouse_down(MouseButton::Right, popup(Target::Folder(p), cx)),
                         )
                         .child(
                             icon_btn(
@@ -295,6 +303,7 @@ impl Workspace {
             } else {
                 tip
             };
+            let drag_label = c.name.clone();
             return nav(
                 ("source", c.id as usize),
                 "drive",
@@ -302,14 +311,15 @@ impl Workspace {
                 SOFT,
                 selected,
             )
+            .debug_selector(move || format!("catalog-{n}"))
             .pl(px(10. + inset))
             .child(dot(if online { GOOD } else { FAINT }))
             .child(label(c.count.to_string(), 11.5, FAINT).flex_none())
+            .on_drag(CatalogDrag(c.id), move |_, _, _, cx| {
+                cx.new(|_| Tip(drag_label.clone()))
+            })
             .tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())
-            .on_mouse_down(
-                MouseButton::Right,
-                self.nav_popup(Scope::Folder(c.id, PathBuf::new()), cx),
-            )
+            .on_mouse_down(MouseButton::Right, popup(Target::Catalog(c.id), cx))
             .on_click(click(Cmd::Scope(Scope::Folder(c.id, PathBuf::new())), cx))
             .into_any_element();
         }
@@ -320,17 +330,18 @@ impl Workspace {
         if n <= self.group_rows(Group::Collections) {
             let c = &data.collections[n - 1];
             let scope = Scope::Collection(c.id);
-            return nav(
+            let row = nav(
                 ("collection", c.id as usize),
                 "collection",
                 c.name.clone(),
                 0x9caffc,
                 self.loc.scope == scope,
             )
+            .debug_selector(move || format!("collection-{n}"))
             .child(label(c.members.len().to_string(), 11.5, FAINT).flex_none())
-            .on_mouse_down(MouseButton::Right, self.nav_popup(scope.clone(), cx))
-            .on_click(click(Cmd::Scope(scope), cx))
-            .into_any_element();
+            .on_mouse_down(MouseButton::Right, popup(Target::Collection(c.id), cx))
+            .on_click(click(Cmd::Scope(scope.clone()), cx));
+            return drop_target(row, scope, cx).into_any_element();
         }
         n -= self.group_rows(Group::Collections) + 1;
         if !self.prefs.saved.is_empty() {
@@ -353,12 +364,7 @@ impl Workspace {
                     self.loc == q.location,
                 )
                 .tooltip(move |_, cx| cx.new(|_| Tip(hint.clone())).into())
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |s, _, w, cx| {
-                        s.command(Cmd::Searches(searches::Action::Edit(id)), w, cx)
-                    }),
-                )
+                .on_mouse_down(MouseButton::Right, popup(Target::Search(id), cx))
                 .on_click(click(Cmd::Searches(searches::Action::Recall(id)), cx))
                 .into_any_element();
             }
@@ -388,10 +394,12 @@ impl Workspace {
         }
         let (tag, count) = data.tag_at(n - 1).expect("navigation row within tag count");
         let scope = Scope::Tag(tag.into());
-        nav(("t", n), "tag", tag.into(), SOFT, self.loc.scope == scope)
+        let row = nav(("t", n), "tag", tag.into(), SOFT, matches!(&self.loc.scope, Scope::Tag(active) if active.to_lowercase() == tag.to_lowercase()))
+            .debug_selector(move || format!("tag-{n}"))
             .child(label(count.to_string(), 11.5, FAINT))
-            .on_click(click(Cmd::Scope(scope), cx))
-            .into_any_element()
+            .on_mouse_down(MouseButton::Right, popup(Target::Tag(tag.into()), cx))
+            .on_click(click(Cmd::Scope(scope.clone()), cx));
+        drop_target(row, scope, cx).into_any_element()
     }
 
     pub(super) fn visible_sidebar_width(&self, window: &Window, limit: f32) -> f32 {
@@ -458,6 +466,9 @@ impl Workspace {
                     .collect::<Vec<_>>()
             }),
         )
+        .with_decoration(
+            scrollbar::Bar::new(cx, &self.side_scroll, "sidebar-scrollbar").inset(px(4.)),
+        )
         .w_full()
         .flex_1()
         .min_h_0();
@@ -493,5 +504,151 @@ impl Workspace {
                             .on_click(click(Cmd::Show(Dialog::Help), cx)),
                     ),
             )
+    }
+}
+
+#[cfg(all(test, feature = "visual-test", debug_assertions))]
+mod tests {
+    use super::{Cmd, CollectionEdit, Group, Scope};
+    use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
+
+    fn drop_on(cx: &mut VisualTestContext, from: &'static str, to: &'static str) {
+        let origin = cx.debug_bounds(from).expect(from).center();
+        let target = cx.debug_bounds(to).expect(to).center();
+        cx.simulate_mouse_down(origin, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(
+            point(origin.x - px(10.), origin.y),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn mixed_drag_can_add_archive_members_without_offering_them_as_originals(
+        cx: &mut TestAppContext,
+    ) {
+        use std::{fs, io::Write, sync::atomic::AtomicBool};
+        let (home, view, cx) = crate::app::tests::workspace(cx);
+        let path = home.0.join("source/export.zip");
+        let mut archive = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        archive
+            .start_file("extra.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(b"inside").unwrap();
+        archive.finish().unwrap();
+        view.update_in(cx, |s, w, cx| s.command(Cmd::Refresh, w, cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.update_in(cx, |s, w, cx| {
+            s.edit_collection(CollectionEdit::Create("Drafts".into()), false, cx);
+            s.command(Cmd::Search("ext:txt".into()), w, cx);
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |s, w, cx| {
+            assert_eq!(s.results.len(), 3);
+            s.command(Cmd::SelectAll, w, cx);
+            let drag = s.drag_selection(0, s.index.items[s.results[0]].id).unwrap();
+            assert!(drag.ids(&AtomicBool::new(false)).is_err());
+        });
+        cx.run_until_parked();
+        drop_on(cx, "item-0", "collection-1");
+        view.read_with(cx, |s, _| {
+            assert_eq!(s.index.collections[0].members.len(), 3);
+            assert_eq!(s.loc.search, "ext:txt");
+            assert_eq!(s.selection_count(), 3);
+        });
+        assert!(!home.0.join("source/extra.txt").exists());
+    }
+
+    #[gpui::test]
+    fn dragging_catalogs_changes_only_the_folder_on_the_existing_card(cx: &mut TestAppContext) {
+        use crate::app::{Settings, library::Action};
+        let (home, view, cx) = crate::app::tests::workspace(cx);
+        let id = view.update_in(cx, |s, w, cx| {
+            s.command(Cmd::Library(Action::Card), w, cx);
+            s.source().unwrap().id
+        });
+        cx.simulate_input("Archive/Rushes");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("Shelf 8");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("Mirror");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let check = |folder: &str| {
+            let settings = Settings::open(&home.0.join("db")).unwrap();
+            let card = &settings.tree.cards[&id];
+            assert_eq!(card.folder, folder);
+            assert_eq!(card.location, "Shelf 8");
+            assert_eq!(card.notes, "Mirror");
+        };
+        check("Archive/Rushes");
+        drop_on(cx, "catalog-2", "folder-0");
+        check("Archive");
+        drop_on(cx, "catalog-1", "CATALOGS");
+        check("");
+        assert_eq!(
+            std::fs::read(home.0.join("source/alpha.txt")).unwrap(),
+            b"one"
+        );
+        view.read_with(cx, |s, _| {
+            assert_eq!(s.source().unwrap().id, id);
+            assert_eq!(s.results.len(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn offline_drag_organizes_only_dragged_rows_and_keeps_the_current_view(
+        cx: &mut TestAppContext,
+    ) {
+        let (home, view, cx) = crate::app::tests::workspace(cx);
+        let scope = view.update_in(cx, |s, _, cx| {
+            s.collapsed = 1 << Group::Types as u8;
+            s.tag_selection("Client".into(), false, cx);
+            s.edit_collection(CollectionEdit::Create("Review".into()), false, cx);
+            s.loc.scope.clone()
+        });
+        cx.run_until_parked();
+        std::fs::rename(home.0.join("source"), home.0.join("away")).unwrap();
+        view.update_in(cx, |s, _, cx| s.check_sources(cx));
+        cx.run_until_parked();
+        let before = view.update_in(cx, |s, _, cx| {
+            assert!(s.index.online.is_empty());
+            assert_eq!(s.selection_count(), 1);
+            assert!(s.index.items[s.results[1]].tags.is_empty());
+            cx.notify();
+            s.drag_selection(1, s.index.items[s.results[1]].id).unwrap()
+        });
+        cx.run_until_parked();
+
+        drop_on(cx, "item-1", "tag-1");
+        view.update_in(cx, |s, w, cx| {
+            assert_eq!(s.loc.scope, scope);
+            assert_eq!(s.selected, 0);
+            assert_eq!(s.index.items[s.results[1]].tags, "Client");
+            assert!(before.rows(&s.index).is_none());
+            s.organize_drop(before, &Scope::Collection(s.index.collections[0].id), cx);
+            s.command(Cmd::UndoAnnotation, w, cx);
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |s, _, cx| {
+            assert!(s.index.collections[0].members.is_empty());
+            assert!(s.index.items[s.results[1]].tags.is_empty());
+            assert_eq!(s.current().unwrap().tags, "Client");
+            s.select_all();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        drop_on(cx, "item-0", "collection-1");
+        view.read_with(cx, |s, _| {
+            assert_eq!(s.loc.scope, scope);
+            assert_eq!(s.selection_count(), 2);
+            assert_eq!(s.index.collections[0].members.len(), 2);
+            assert_eq!(s.index.sources.len(), 1);
+        });
     }
 }

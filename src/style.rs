@@ -6,7 +6,7 @@ pub const BASE: u32 = 0x17181c;
 pub const PANEL: u32 = 0x202126;
 pub const BAR: u32 = 0x26272d;
 pub const LINE: u32 = 0x34353b;
-pub const FAINT: u32 = 0x818591;
+pub const FAINT: u32 = 0x999eac;
 pub const SOFT: u32 = 0xb5b7c2;
 pub const TEXT: u32 = 0xe7e8ef;
 pub const ACCENT: u32 = 0x91b1ff;
@@ -161,7 +161,12 @@ pub fn dot(color: u32) -> Div {
 pub struct Tip(pub String);
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        label(self.0.clone(), 12., TEXT)
+        div()
+            .text_color(rgb(TEXT))
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .child(self.0.clone())
+            .max_w(px(475.))
             .px(px(9.))
             .py(px(4.))
             .bg(rgb(0x101115))
@@ -180,6 +185,8 @@ pub fn icon_btn(
     let tip = tip.into();
     row()
         .id(id)
+        .role(Role::Button)
+        .aria_label(tip.clone())
         .justify_center()
         .size(px(29.))
         .flex_none()
@@ -198,6 +205,8 @@ pub fn button(
 ) -> Stateful<Div> {
     row()
         .id(id)
+        .role(Role::Button)
+        .aria_label(title)
         .h(px(31.))
         .flex_none()
         .px(px(11.))

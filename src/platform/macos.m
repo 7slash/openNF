@@ -48,6 +48,24 @@ FinderResult opennf_finder_tags(const char *path) {
     }
 }
 
+// Read only the comment attached to this item. Mounted archives may have
+// neither Spotlight indexing nor a Finder desktop database. Never ask Finder
+// to open the volume and never parse a parent folder's .DS_Store.
+char *opennf_finder_comment(const char *path) {
+    static const char key[] = "com.apple.metadata:kMDItemFinderComment";
+    ssize_t size = getxattr(path, key, NULL, 0, 0, XATTR_NOFOLLOW);
+    if (size <= 0 || size > 64 * 1024) return NULL;
+    @autoreleasepool {
+        NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)size];
+        if (getxattr(path, key, data.mutableBytes, data.length, 0, XATTR_NOFOLLOW) != size) return NULL;
+        id value = [NSPropertyListSerialization propertyListWithData:data
+                    options:NSPropertyListImmutable format:NULL error:NULL];
+        if (![value isKindOfClass:NSString.class]) return NULL;
+        const char *text = [value UTF8String];
+        return text && *text ? strdup(text) : NULL;
+    }
+}
+
 FinderResult opennf_set_finder_tags(int fd, const char *tags, int label) {
     @autoreleasepool {
         // NSURL's public setters preserve Finder's tag representation.

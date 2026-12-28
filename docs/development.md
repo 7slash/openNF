@@ -10,6 +10,8 @@ See the [build instructions](../README.md#run-from-source) for native dependenci
 
 ## Tests
 
+The [workflow audit](audit.md) connects user feedback to the changes and includes a manual verification checklist.
+
 The tests create temporary sources and use GPUI's simulated windows and clipboard. Run the following checks from the repository root. The `visual-test` feature includes UI interactions. The disk image test is opt-in.
 
 ```sh
@@ -34,6 +36,8 @@ OPENNF_RENDER="$work/result.png" cargo run --locked --features visual-test
 ```
 
 For an image-only frame, point `OPENNF_TEST_FOLDER` at a disposable folder containing one photo and set `OPENNF_DIALOG=fullscreen-gallery` alongside `OPENNF_RENDER`. This exercises the presentation layout without putting the native window into fullscreen.
+
+Use `OPENNF_WIDTH=870 OPENNF_HEIGHT=560` for a minimum-size check. `OPENNF_KEYS` runs simulated keystrokes before `OPENNF_QUERY` and `OPENNF_DIALOG`. Try `OPENNF_KEYS="cmd-a cmd-t"` for batch editing, `OPENNF_DIALOG=overview` with several catalogs, or `OPENNF_QUERY=is:duplicate OPENNF_DIALOG=copies` with same-name, same-size files. When scanning test fixtures, `OPENNF_TEST_CHECKSUMS=1` and `OPENNF_TEST_FINDER_COMMENTS=1` opt in to those two scan settings. Other panels include `rule`, `append`, `context`, `breadcrumbs`, `metadata`, `scope`, `scope-save`, `storage` and `scan-report`. The last option displays the batch just scanned or the first catalog’s retained diagnostics. Always provide a disposable data directory. Commands and scan options can persist to that directory.
 
 ## Local macOS bundle
 
@@ -119,7 +123,9 @@ The same smoothing applies to continuous input from drivers that omit gesture ph
 
 The app leaves thermal throttling enabled and disables GPUI's additional frame interval limits for inactive windows and low power mode. This can increase energy use during scrolling.
 
-Four thumbnail workers prioritize visible images. Up to three workers can decode nearby previews in the scroll direction. The browser looks ahead 12 items or two grid rows, whichever is larger, capped at 32 items and 8 MiB of estimated pixel data. On macOS, [ImageIO](https://developer.apple.com/documentation/imageio/cgimagesourcecreatethumbnailatindex(_:_:_:)) downsamples saved JPEGs for the requested display size. The portable decoder handles PNGs and JPEGs that ImageIO declines.
+Four thumbnail workers prioritize visible images. Up to three workers can decode nearby previews in the scroll direction. At ordinary speeds the browser looks ahead 12 items or two grid rows, whichever is larger, capped at 32 items and 8 MiB of estimated pixel data. On macOS, [ImageIO](https://developer.apple.com/documentation/imageio/cgimagesourcecreatethumbnailatindex(_:_:_:)) downsamples saved JPEGs for the requested display size. The portable decoder handles PNGs and JPEGs that ImageIO declines.
+
+When a grid gesture brings in more than a dozen cells per tick, the cache can request 96 px previews for incoming tiles. It retains visible full-size textures and limits the temporary queue to 64 requests. A single scheduled redraw coalesces completions until the next display tick. Smaller textures can use up to 56 uploads within the same 2 MiB limit. A slower step, a whole-viewport jump or the first stationary tick requests display resolution again. The stress benchmark counts intermediate paints separately from tiny fallbacks and checks that detail returns without further input.
 
 Full thumbnail uploads are limited to 12 images and 2 MiB per frame, with room for a single larger image. A grid can spend unused capacity on its next row. While a decode or upload is pending, all views can reuse a recently painted size or draw a tiny version of the saved preview directly from the index. Its SQLite blob contains the preview width and height as two little-endian 16-bit integers, followed by up to 12 × 12 BGRA pixels. Only visible fallback images need textures. Files without usable previews retain their file type icons.
 

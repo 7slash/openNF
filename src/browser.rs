@@ -17,11 +17,14 @@ use std::{
 
 mod items;
 mod search;
+mod vocabulary;
 pub use items::Items;
 use search::Expression;
 pub use search::{
-    finder_label, search_terms, top_level_terms, unwrap_alternatives, valid_comparison,
+    finder_label, parse_duration, search_terms, top_level_terms, unwrap_alternatives,
+    valid_comparison,
 };
+pub use vocabulary::{TagCounts, distinct_tags};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Scope {
@@ -118,13 +121,21 @@ pub struct CatalogData {
     pub recent: usize,
     pub copies: HashSet<usize>,
     pub verified: HashSet<usize>,
+    pub hashed: usize,
     names: Vec<String>,
     name_order: OnceLock<(Arc<Vec<usize>>, u64)>,
     recent_since: i64,
     // Rooted by catalog so two identically named folders can coexist across disks.
-    children: HashMap<i64, HashMap<PathBuf, Vec<usize>>>,
+    children: HashMap<i64, HashMap<PathBuf, Directory>>,
     // Folder item ID -> representative file rows in this snapshot.
     folder_previews: HashMap<i64, Vec<usize>>,
+}
+
+#[derive(Default)]
+struct Directory {
+    // The root has no item. ZIPs can have both an item and virtual children.
+    owner: Option<usize>,
+    rows: Vec<usize>,
 }
 
 impl std::ops::Deref for Index {
@@ -140,37 +151,14 @@ pub struct Matches {
     pub selected: usize,
 }
 
-/// Sorted tags support direct access to just the visible rows of the sidebar.
-#[derive(Default, Clone)]
-pub struct TagCounts(Vec<(String, usize)>);
-
-impl TagCounts {
-    fn find(&self, name: &str) -> Result<usize, usize> {
-        self.0.binary_search_by(|(tag, _)| tag.as_str().cmp(name))
-    }
-
-    fn add(&mut self, tag: &str) {
-        match self.find(tag) {
-            Ok(idx) => self.0[idx].1 += 1,
-            Err(idx) => self.0.insert(idx, (tag.to_owned(), 1)),
-        }
-    }
-
-    fn remove(&mut self, tag: &str) {
-        if let Ok(idx) = self.find(tag) {
-            self.0[idx].1 -= 1;
-            if self.0[idx].1 == 0 {
-                self.0.remove(idx);
-            }
-        }
-    }
-}
-
-impl std::ops::Index<&str> for TagCounts {
-    type Output = usize;
-    fn index(&self, tag: &str) -> &usize {
-        &self.0[self.find(tag).expect("unknown tag")].1
-    }
+/// Evidence from the two most recent catalog snapshots. Two paths can
+/// describe the same physical file, even in different catalogs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CopyEvidence {
+    Reference,
+    SameChecksum,
+    NameAndSize,
+    DifferentChecksum,
 }
 
 pub fn name(item: &Item) -> Cow<'_, str> {
@@ -242,7 +230,7 @@ impl Index {
         let mut seen = HashMap::new();
         let mut checksums = HashMap::new();
         let mut folders = Vec::new();
-        let mut counts = BTreeMap::new();
+        let mut counts = vocabulary::Builder::default();
         let mut favorites = 0;
         for (idx, item) in items.iter().enumerate() {
             if item.kind != Kind::Folder
@@ -255,29 +243,35 @@ impl Index {
             if item.kind != Kind::Folder
                 && !item.archived
                 && let Some(hash) = item.checksum.as_deref().filter(|hash| !hash.is_empty())
-                && let Some(first) = checksums.insert((hash, item.size), idx)
             {
-                data.verified.extend([first, idx]);
+                data.hashed += 1;
+                if let Some(first) = checksums.insert((hash, item.size), idx) {
+                    data.verified.extend([first, idx]);
+                }
             }
             if item.kind == Kind::Folder {
                 folders.push(idx);
             }
             let children_by_path = data.children.entry(item.catalog_id).or_default();
-            if item.kind == Kind::Folder {
-                children_by_path.entry(item.path.clone()).or_default();
+            if matches!(item.kind, Kind::Folder | Kind::Archive) {
+                children_by_path.entry(item.path.clone()).or_default().owner = Some(idx);
             }
             let parent = item.path.parent().unwrap_or(Path::new(""));
             if let Some(children) = children_by_path.get_mut(parent) {
-                children.push(idx);
+                children.rows.push(idx);
             } else {
-                children_by_path.insert(parent.to_owned(), vec![idx]);
+                children_by_path.insert(
+                    parent.to_owned(),
+                    Directory {
+                        owner: None,
+                        rows: vec![idx],
+                    },
+                );
             }
             *data.counts.entry(item.kind).or_default() += 1;
             data.recent += usize::from(item.modified >= data.recent_since);
             favorites += usize::from(item.favorite);
-            for tag in tags(&item.tags) {
-                *counts.entry(tag.to_owned()).or_default() += 1;
-            }
+            counts.include(&item.tags);
         }
         // SQLite does not guarantee parent-before-child order. Every descendant
         // has a longer path, so a single bottom-up pass covers deep trees too.
@@ -287,7 +281,7 @@ impl Index {
         folders.sort_unstable_by_key(|&i| std::cmp::Reverse(items[i].path.as_os_str().len()));
         for idx in folders {
             let folder = &items[idx];
-            let children = &data.children[&folder.catalog_id][&folder.path];
+            let children = &data.children[&folder.catalog_id][&folder.path].rows;
             // Pick once while indexing, never walk a large folder during paint.
             // If it only has subfolders, sample one preview from each branch.
             let mut previews: Vec<_> = children
@@ -314,7 +308,7 @@ impl Index {
         Self {
             data: Arc::new(data),
             items: Items::from(items),
-            tags: Arc::new(TagCounts(counts.into_iter().collect())),
+            tags: Arc::new(counts.finish()),
             favorites,
             online: Arc::default(),
             collections: Arc::default(),
@@ -328,10 +322,10 @@ impl Index {
         self.favorites = self.favorites - usize::from(old.favorite) + usize::from(item.favorite);
         if old.tags != item.tags {
             let counts = Arc::make_mut(&mut self.tags);
-            for tag in tags(&old.tags) {
+            for tag in distinct_tags(&old.tags) {
                 counts.remove(tag);
             }
-            for tag in tags(&item.tags) {
+            for tag in distinct_tags(&item.tags) {
                 counts.add(tag);
             }
         }
@@ -341,17 +335,6 @@ impl Index {
         old.note = item.note;
     }
 
-    pub fn tag_at(&self, idx: usize) -> Option<(&str, usize)> {
-        self.tags
-            .0
-            .get(idx)
-            .map(|(name, count)| (name.as_str(), *count))
-    }
-
-    pub fn tag_count(&self) -> usize {
-        self.tags.0.len()
-    }
-
     pub fn source(&self, id: i64) -> Option<&Catalog> {
         // Library::snapshot returns catalogs ordered by ID.
         self.sources
@@ -359,16 +342,72 @@ impl Index {
             .ok()
             .map(|i| &self.sources[i])
     }
+
+    pub fn has_copy_candidates(&self, idx: usize) -> bool {
+        self.copies.contains(&idx) || self.verified.contains(&idx)
+    }
+
+    /// Include renamed files with identical checksums and explicitly identify
+    /// same-name, same-size candidates whose recorded contents differ.
+    pub fn compare_copies(
+        &self,
+        idx: usize,
+        canceled: impl Fn() -> bool,
+    ) -> Option<Vec<(usize, CopyEvidence)>> {
+        let item = &self.items[idx];
+        let mut rows = vec![(idx, CopyEvidence::Reference)];
+        if !self.has_copy_candidates(idx) {
+            return Some(rows);
+        }
+        let candidates = self.copies.union(&self.verified);
+        for (n, &other) in candidates.enumerate() {
+            if n.is_multiple_of(256) && canceled() {
+                return None;
+            }
+            let candidate = &self.items[other];
+            if idx == other || candidate.size != item.size {
+                continue;
+            }
+            let hashes = item
+                .checksum
+                .as_deref()
+                .zip(candidate.checksum.as_deref())
+                .filter(|(a, b)| !a.is_empty() && !b.is_empty());
+            let evidence = match hashes {
+                Some((a, b)) if a == b => CopyEvidence::SameChecksum,
+                _ if item.size == 0 || self.names[idx] != self.names[other] => continue,
+                Some(_) => CopyEvidence::DifferentChecksum,
+                None => CopyEvidence::NameAndSize,
+            };
+            rows.push((other, evidence));
+        }
+        rows.sort_unstable_by_key(|&(i, evidence)| {
+            let i = &self.items[i];
+            (evidence, i.catalog_id, &i.path)
+        });
+        Some(rows)
+    }
     pub fn contains_folder(&self, id: i64, path: &Path) -> bool {
         self.children
             .get(&id)
-            .is_some_and(|map| map.contains_key(path))
+            .and_then(|map| map.get(path))
+            .is_some_and(|d| {
+                !d.rows.is_empty()
+                    || d.owner
+                        .is_some_and(|row| self.items[row].kind == Kind::Folder)
+            })
+    }
+    /// Lookup stays independent of the number of siblings in the enclosing folder.
+    pub fn container_item(&self, id: i64, path: &Path) -> Option<&Item> {
+        let d = self.children.get(&id)?.get(path)?;
+        let item = &self.items[d.owner?];
+        (item.kind == Kind::Folder || !d.rows.is_empty()).then_some(item)
     }
     pub fn children(&self, id: i64, path: &Path) -> &[usize] {
         self.children
             .get(&id)
             .and_then(|map| map.get(path))
-            .map_or(&[], Vec::as_slice)
+            .map_or(&[], |d| d.rows.as_slice())
     }
     pub fn folder_previews(
         &self,
@@ -387,6 +426,58 @@ impl Index {
         item.kind == Kind::Folder
             || (item.kind == Kind::Archive
                 && !self.children(item.catalog_id, &item.path).is_empty())
+    }
+    /// Resolve a virtual path using catalog rows only. A ZIP member is not a
+    /// filesystem path, and a directory may itself be named like an archive.
+    pub fn containing_archive(&self, item: &Item) -> Option<&Item> {
+        if !item.archived {
+            return None;
+        }
+        item.path.ancestors().skip(1).find_map(|path| {
+            self.container_item(item.catalog_id, path)
+                .filter(|parent| !parent.archived && parent.kind == Kind::Archive)
+        })
+    }
+
+    /// Sum the top-most entries in a selection. A folder includes all its
+    /// indexed descendants. A ZIP contributes its stored size, but selecting
+    /// only members reports their expanded sizes.
+    pub fn total_bytes(
+        &self,
+        rows: impl Iterator<Item = usize> + Clone,
+        cancel: &AtomicBool,
+    ) -> Option<u64> {
+        let mut parents = HashSet::new();
+        let mut bytes = 0u64;
+        for (n, idx) in rows.clone().enumerate() {
+            if n.is_multiple_of(256) && cancel.load(AtomicOrdering::Relaxed) {
+                return None;
+            }
+            let item = &self.items[idx];
+            bytes = bytes.saturating_add(item.size);
+            if self.container(item) {
+                parents.insert((item.catalog_id, item.path.as_path()));
+            }
+        }
+        if parents.is_empty() {
+            return Some(bytes);
+        }
+        bytes = 0;
+        for (n, idx) in rows.enumerate() {
+            if n.is_multiple_of(256) && cancel.load(AtomicOrdering::Relaxed) {
+                return None;
+            }
+            let item = &self.items[idx];
+            if !item
+                .path
+                .ancestors()
+                .skip(1)
+                .any(|p| parents.contains(&(item.catalog_id, p)))
+            {
+                bytes = bytes.saturating_add(item.size);
+            }
+        }
+        Some(bytes)
     }
 
     pub fn results(&self, location: &Location, sort: Sort, descending: bool) -> Vec<usize> {
@@ -421,10 +512,15 @@ impl Index {
         if cancel.load(AtomicOrdering::Relaxed) {
             return None;
         }
-        let terms = Expression::parse(&location.search);
+        let mut terms = Expression::parse(&location.search);
+        terms.prepare(self, cancel)?;
         let catalogs = match &location.scope {
             Scope::Catalogs(ids) => ids.iter().copied().collect::<HashSet<_>>(),
             _ => HashSet::new(),
+        };
+        let tag_key = match &location.scope {
+            Scope::Tag(tag) => tag.to_lowercase(),
+            _ => String::new(),
         };
         let collection = if let Scope::Collection(id) = location.scope {
             self.collections.iter().find(|c| c.id == id)
@@ -467,6 +563,7 @@ impl Index {
         let len = candidates.map_or(self.items.len(), <[_]>::len);
         let mut rows = Vec::with_capacity(if all || direct.is_some() { len } else { 0 });
         let mut bytes = 0u64;
+        let mut may_overlap = false;
         let mut keep_row = None;
         let mut scratch = String::new();
         for pos in 0..len {
@@ -482,7 +579,13 @@ impl Index {
                 Scope::Copies => self.copies.contains(&idx),
                 Scope::VerifiedCopies => self.verified.contains(&idx),
                 Scope::Catalogs(_) => catalogs.contains(&item.catalog_id),
-                Scope::Tag(tag) => tags(&item.tags).any(|t| t == tag),
+                Scope::Tag(_) => tags(&item.tags).any(|t| {
+                    if t.is_ascii() {
+                        t.eq_ignore_ascii_case(&tag_key)
+                    } else {
+                        t.to_lowercase() == tag_key
+                    }
+                }),
                 Scope::Collection(_) => collection.is_some_and(|c| c.members.contains(&item.id)),
                 Scope::Kind(kind) => item.kind == *kind,
                 Scope::Folder(id, path) => {
@@ -497,10 +600,16 @@ impl Index {
                 if keep == Some(item.id) {
                     keep_row = Some(idx);
                 }
-                if item.kind != Kind::Folder {
+                if !all || direct.is_some() || (item.kind != Kind::Folder && !item.archived) {
                     bytes = bytes.saturating_add(item.size);
                 }
+                may_overlap |= matches!(item.kind, Kind::Folder | Kind::Archive);
             }
+        }
+        // Siblings never overlap. A complete catalog already counts each
+        // physical entry once. Only arbitrary subsets need ancestry checks.
+        if !all && direct.is_none() && may_overlap {
+            bytes = self.total_bytes(rows.iter().copied(), cancel)?;
         }
         if ordered.is_some() {
             if descending {
@@ -545,7 +654,9 @@ impl Index {
         sort_cancellable(&mut pending, compare, cancel)?;
         let mut rows = Vec::with_capacity(roots.len());
         let mut selected = 0;
-        let mut bytes = 0u64;
+        let bytes = roots
+            .iter()
+            .fold(0u64, |n, &idx| n.saturating_add(self.items[idx].size));
         while let Some(idx) = pending.pop() {
             if rows.len().is_multiple_of(256) && cancel.load(AtomicOrdering::Relaxed) {
                 return None;
@@ -555,9 +666,6 @@ impl Index {
                 selected = rows.len();
             }
             rows.push(idx);
-            if item.kind != Kind::Folder {
-                bytes = bytes.saturating_add(item.size);
-            }
             if expanded.contains(&item.id) && self.container(item) {
                 let start = pending.len();
                 pending.extend_from_slice(self.children(item.catalog_id, &item.path));
@@ -726,6 +834,7 @@ mod tests {
             checksum: None,
             finder_tags: String::new(),
             finder_color: 0,
+            finder_comment: Box::default(),
         }
     }
 
@@ -740,6 +849,7 @@ mod tests {
             .timestamp();
         items[0].finder_tags = "Pink, To Review".into();
         items[0].finder_color = 6;
+        items[0].finder_comment = "Client’s café proofs".into();
         items[1].catalog_id = 2;
         items[1].details =
             "Title: Red Sun\nArtist: Earth OR Sky\nDuration: 1:20:03\nYear: 2005".into();
@@ -770,6 +880,9 @@ mod tests {
             search(r#"artist:"Earth OR Sky" duration:>=1:20:03 duration:<4804"#),
             [1]
         );
+        assert_eq!(search(r#"comment:"Café proofs""#), [0]);
+        assert_eq!(search("proofs"), [0]);
+        assert!(search("note:proofs").is_empty());
         assert!(search("duration:>4803 OR duration:1:70:00").is_empty());
         assert_eq!(
             search("iso:>=600 width:3600 height:<2500 lens:35 captured:2025-07-12"),
@@ -920,6 +1033,50 @@ mod tests {
         assert_eq!(index.tag_count(), 2);
         assert_eq!(reader.tag_at(1), Some(("zulu", 1)));
         assert_eq!((index.favorites, reader.favorites), (0, 1));
+    }
+
+    #[test]
+    fn review_queries_distinguish_unhashed_unfiled_and_unpreviewed_files() {
+        let mut items: Vec<_> = (1..=5).map(example).collect();
+        items[0].note = "Needs a caption".into();
+        items[0].thumbnail = Some("cached.jpg".into());
+        items[0].tags = "Résumé, RÉSUMÉ".into();
+        items[1].tags = "résumé".into();
+        items[1].checksum = Some("ab".repeat(32));
+        items[2].checksum = Some("cd".repeat(32));
+        items[3].checksum = Some("ab".repeat(32));
+        items[4].kind = Kind::Folder;
+        let mut index = Index::from_items(vec![], items);
+        index.collections = Arc::new(vec![Collection {
+            id: 1,
+            name: "Client Review".into(),
+            members: HashSet::from([1, 2, 5]),
+        }]);
+        let search = |query: &str| {
+            let mut rows = index.results(
+                &Location {
+                    search: query.into(),
+                    ..Default::default()
+                },
+                Sort::Name,
+                false,
+            );
+            rows.sort_unstable();
+            rows
+        };
+        assert_eq!(index.tags["RÉSUMÉ"], 2);
+        assert_eq!(search("is:note is:preview"), [0]);
+        assert_eq!(search("is:unpreviewed"), [1, 2, 3]);
+        assert_eq!(search("is:tagged"), [0, 1]);
+        assert_eq!(search("is:unmatched"), [2]);
+        assert_eq!(search("is:hashed"), [1, 2, 3]);
+        assert_eq!(search("is:unfiled"), [2, 3]);
+        assert_eq!(search(r#"collection:"client review" -is:preview"#), [1, 4]);
+        assert_eq!(
+            search(r#"(is:unfiled OR collection:"Client Review") is:tagged"#),
+            [0, 1]
+        );
+        assert!(search("collection:client").is_empty());
     }
 
     #[test]

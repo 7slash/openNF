@@ -23,6 +23,7 @@ pub(super) enum Action {
     Choose,
     Recall(i64),
     Edit(i64),
+    Duplicate(i64),
     Save,
     Delete(i64),
 }
@@ -33,6 +34,7 @@ pub(super) struct Selection {
     pub selected: BTreeSet<i64>,
     pub custom: bool,
     recursive: bool,
+    pub scroll: UniformListScrollHandle,
 }
 
 impl Selection {
@@ -47,6 +49,7 @@ impl Selection {
             custom: choose || matches!(location.scope, Scope::Catalogs(_)),
             selected,
             recursive: location.recursive,
+            scroll: UniformListScrollHandle::new(),
         }
     }
     fn scope(&self) -> Scope {
@@ -190,8 +193,36 @@ impl Workspace {
             Action::Choose => {
                 self.scope_choice = Selection::new(&self.loc, true);
                 self.dialog = Some(Dialog::Searches(Panel::Choose));
+                self.fields[2].update(cx, |f, cx| {
+                    f.set_multiline(false);
+                    f.set_text(String::new(), cx);
+                });
+                if self.can_filter_catalogs() {
+                    self.fields[2].focus_handle(cx).focus(w, cx);
+                }
             }
             Action::Edit(id) => self.bookmark(Some(id), w, cx),
+            Action::Duplicate(id) => {
+                if let Some(saved) = self.prefs.saved.iter().find(|s| s.id == id) {
+                    let mut name = format!("{} copy", saved.name);
+                    for n in 2.. {
+                        if !self
+                            .prefs
+                            .saved
+                            .iter()
+                            .any(|s| s.name.eq_ignore_ascii_case(&name))
+                        {
+                            break;
+                        }
+                        name = format!("{} copy {n}", saved.name);
+                    }
+                    let query = saved.location.search.clone();
+                    self.scope_choice = Selection::new(&saved.location, false);
+                    self.dialog = Some(Dialog::Searches(Panel::Edit(None)));
+                    self.fill_fields([name, query, String::new()], w, cx);
+                    self.fields[0].update(cx, |f, cx| f.highlight(cx));
+                }
+            }
             Action::Recall(id) => {
                 if let Some(saved) = self.prefs.saved.iter().find(|s| s.id == id) {
                     let location = saved.location.clone();
@@ -204,6 +235,7 @@ impl Workspace {
                         Scope::Collection(id) => {
                             !self.index.collections.iter().any(|c| c.id == *id)
                         }
+                        Scope::Tag(name) => self.index.tags.get(name).is_none(),
                         Scope::Catalogs(ids) => {
                             ids.iter().all(|id| self.index.source(*id).is_none())
                         }
@@ -263,6 +295,10 @@ impl Workspace {
         }
     }
 
+    pub(super) fn can_filter_catalogs(&self) -> bool {
+        self.scope_choice.custom && self.index.sources.len() > 4
+    }
+
     pub(super) fn search_panel(&self, panel: Panel, cx: &Cx) -> Div {
         use dialogs::{body, field, modal};
         let editing = matches!(panel, Panel::Edit(_));
@@ -297,6 +333,21 @@ impl Workspace {
             }
             scope => self.scope_title(&scope),
         };
+        let filterable = self.can_filter_catalogs();
+        let query = if filterable {
+            self.fields[2].read(cx).text().to_lowercase()
+        } else {
+            String::new()
+        };
+        let shown = Arc::new(
+            self.index
+                .sources
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| choice.custom && self.prefs.tree.matches(c, &query))
+                .map(|(n, _)| n)
+                .collect::<Vec<_>>(),
+        );
         panel_view = panel_view.child(
             row()
                 .gap(px(6.))
@@ -304,11 +355,44 @@ impl Workspace {
                 .when(!choice.custom, |e| {
                     e.child(
                         button("choose-locations", "Choose catalogs…", "drive", false).on_click(
-                            cx.listener(|s, _, _, cx| {
+                            cx.listener(|s, _, w, cx| {
                                 s.scope_choice.custom = true;
+                                if s.can_filter_catalogs() {
+                                    s.fields[2].focus_handle(cx).focus(w, cx);
+                                }
                                 cx.notify()
                             }),
                         ),
+                    )
+                })
+                .when(filterable && !shown.is_empty(), |e| {
+                    let ids = shown
+                        .iter()
+                        .map(|&n| self.index.sources[n].id)
+                        .collect::<Vec<_>>();
+                    let remove = ids.iter().all(|id| choice.selected.contains(id));
+                    e.child(
+                        button(
+                            "toggle-shown",
+                            if remove {
+                                "Deselect shown"
+                            } else {
+                                "Select shown"
+                            },
+                            "check",
+                            false,
+                        )
+                        .debug_selector(|| "toggle-shown".into())
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            for &id in &ids {
+                                if remove {
+                                    s.scope_choice.selected.remove(&id);
+                                } else {
+                                    s.scope_choice.selected.insert(id);
+                                }
+                            }
+                            cx.notify()
+                        })),
                     )
                 })
                 .when(choice.custom && !choice.selected.is_empty(), |e| {
@@ -323,60 +407,128 @@ impl Workspace {
                 }),
         );
         if choice.custom {
-            let n = self.index.sources.len();
-            panel_view = panel_view.child(
-                uniform_list(
-                    "scope-picker",
-                    n,
-                    cx.processor(|s, range: std::ops::Range<usize>, _, cx| {
-                        range
-                            .map(|n| {
-                                let source = &s.index.sources[n];
-                                let id = source.id;
-                                let selected = s.scope_choice.selected.contains(&id);
-                                row()
-                                    .id(("scope", n))
-                                    .w_full()
-                                    .min_w_0()
-                                    .debug_selector(move || format!("scope-{n}"))
-                                    .h(px(34.))
-                                    .px(px(9.))
-                                    .gap(px(9.))
-                                    .cursor_pointer()
-                                    .when(selected, |e| e.bg(rgb(ACTIVE)))
-                                    .hover(|e| e.bg(rgb(0x393c46)))
-                                    .child(glyph(
-                                        if selected { "check" } else { "drive" },
-                                        15.,
-                                        if selected { ACCENT } else { FAINT },
-                                    ))
-                                    .child(label(source.name.clone(), 13., TEXT).max_w(px(190.)))
-                                    .child(
-                                        label(source.root.display().to_string(), 11., SOFT)
+            if filterable {
+                panel_view = panel_view.child(field(
+                    "Filter by name, path, folder, location or note",
+                    &self.fields[2],
+                ));
+            }
+            let n = self
+                .index
+                .sources
+                .len()
+                .clamp(1, if editing { 3 } else { 6 });
+            let height = px(n as f32 * 34.);
+            panel_view = if shown.is_empty() {
+                panel_view.child(
+                    row()
+                        .w_full()
+                        .h(height)
+                        .justify_center()
+                        .rounded(px(6.))
+                        .bg(rgb(BASE))
+                        .child(label("No catalogs match", 13., SOFT)),
+                )
+            } else {
+                panel_view.child(
+                    uniform_list(
+                        "scope-picker",
+                        shown.len(),
+                        cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                            range
+                                .map(|pos| {
+                                    let n = shown[pos];
+                                    let source = &s.index.sources[n];
+                                    let id = source.id;
+                                    let selected = s.scope_choice.selected.contains(&id);
+                                    let location = s
+                                        .prefs
+                                        .tree
+                                        .cards
+                                        .get(&id)
+                                        .map(|c| c.location.as_str())
+                                        .unwrap_or_default();
+                                    let path =
+                                        shell_path(source.root.clone()).display().to_string();
+                                    let description = if location.is_empty() {
+                                        path.clone()
+                                    } else {
+                                        format!("{location}  ·  {path}")
+                                    };
+                                    let online = s.index.online.contains(&id);
+                                    row()
+                                        .id(("scope", n))
+                                        .role(Role::CheckBox)
+                                        .aria_label(source.name.clone())
+                                        .aria_description(description.clone())
+                                        .aria_toggled(selected.into())
+                                        .tooltip(move |_, cx| {
+                                            cx.new(|_| Tip(description.clone())).into()
+                                        })
+                                        .w_full()
+                                        .min_w_0()
+                                        .debug_selector(move || format!("scope-{n}"))
+                                        .h(px(34.))
+                                        .px(px(9.))
+                                        .gap(px(9.))
+                                        .cursor_pointer()
+                                        .when(selected, |e| e.bg(rgb(ACTIVE)))
+                                        .hover(|e| e.bg(rgb(0x393c46)))
+                                        .child(glyph(
+                                            if selected { "check" } else { "drive" },
+                                            15.,
+                                            if selected { ACCENT } else { FAINT },
+                                        ))
+                                        .child(
+                                            label(source.name.clone(), 13., TEXT)
+                                                .w(px(158.))
+                                                .flex_none()
+                                                .text_ellipsis_middle(),
+                                        )
+                                        .child(
+                                            label(
+                                                if location.is_empty() {
+                                                    path
+                                                } else {
+                                                    location.to_owned()
+                                                },
+                                                11.,
+                                                SOFT,
+                                            )
                                             .min_w_0()
                                             .flex_1()
                                             .text_ellipsis_start(),
-                                    )
-                                    .child(dot(if s.index.online.contains(&id) {
-                                        GOOD
-                                    } else {
-                                        FAINT
-                                    }))
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        if !s.scope_choice.selected.insert(id) {
-                                            s.scope_choice.selected.remove(&id);
-                                        }
-                                        cx.notify();
-                                    }))
-                            })
-                            .collect::<Vec<_>>()
-                    }),
+                                        )
+                                        .child(
+                                            row()
+                                                .w(px(55.))
+                                                .gap(px(5.))
+                                                .flex_none()
+                                                .child(dot(if online { GOOD } else { GOLD }))
+                                                .child(label(
+                                                    if online { "Online" } else { "Offline" },
+                                                    11.,
+                                                    SOFT,
+                                                )),
+                                        )
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            if !s.scope_choice.selected.insert(id) {
+                                                s.scope_choice.selected.remove(&id);
+                                            }
+                                            cx.notify();
+                                        }))
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .w_full()
+                    .with_decoration(scrollbar::Bar::new(cx, &choice.scroll, "scope-scrollbar"))
+                    .track_scroll(&choice.scroll)
+                    .h(height)
+                    .bg(rgb(BASE))
+                    .rounded(px(6.)),
                 )
-                .w_full()
-                .h(px(n.clamp(1, if editing { 4 } else { 8 }) as f32 * 34.))
-                .bg(rgb(BASE))
-                .rounded(px(6.)),
-            );
+            };
         }
         if !editing {
             panel_view=panel_view.child(body("Choose one or more catalogs, including offline drives. Leave all unchecked to search the entire library."))
@@ -393,7 +545,7 @@ impl Workspace {
                     |e, id| {
                         e.child(
                             button("delete-search", "Delete", "trash", false)
-                                .on_click(click(Cmd::Searches(Action::Delete(id)), cx)),
+                                .on_click(click(Cmd::Show(Dialog::DeleteSearch(id)), cx)),
                         )
                     },
                 )

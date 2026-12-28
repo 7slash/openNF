@@ -9,10 +9,12 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        let Some(source) = self.source() else { return };
+        let Some(source) = self.menu_source(&old) else {
+            return;
+        };
         let id = source.id;
         if matches!(cmd, Cmd::CatalogInfo) {
-            self.dialog = Some(Dialog::CatalogDetails);
+            self.dialog = Some(Dialog::CatalogDetails(id));
             return;
         }
         if self.progress.is_some() || self.loading || self.history.busy {
@@ -81,7 +83,7 @@ impl Workspace {
         if self.loading
             || self.progress.is_some()
             || self.history.busy
-            || self.source().map(|c| c.id) != Some(id)
+            || self.index.source(id).is_none()
         {
             self.flash("Catalog changed. Choose the new location again.", cx);
             return;
@@ -94,7 +96,7 @@ impl Workspace {
             let _ = this.update(cx, |s, cx| {
                 s.loading = false;
                 match result {
-                    Ok(plan) if s.dialog.is_none() && s.source().map(|c| c.id) == Some(id) => {
+                    Ok(plan) if s.dialog.is_none() && s.index.source(id).is_some() => {
                         s.dialog = Some(Dialog::Relink(Arc::new(plan)));
                     }
                     Ok(_) => s.flash("Catalog changed. Choose the new location again.", cx),
@@ -131,9 +133,9 @@ impl Workspace {
         .detach();
     }
 
-    pub(super) fn catalog_details(&self, cx: &Cx) -> Div {
+    pub(super) fn catalog_details(&self, id: i64, cx: &Cx) -> Div {
         let mut panel = dialogs::modal("Catalog information", cx).w(px(526.));
-        let Some(source) = self.source() else {
+        let Some(source) = self.index.source(id) else {
             return panel;
         };
         let online = self.index.online.contains(&source.id);
@@ -154,6 +156,9 @@ impl Workspace {
         }
         if opts.hidden {
             options.push("Hidden files".into());
+        }
+        if opts.finder_comments {
+            options.push("Finder comments".into());
         }
         if opts.checksums {
             options.push("SHA-256".into());
@@ -238,15 +243,39 @@ impl Workspace {
             if value.is_empty() {
                 continue;
             }
+            let show_skips = label_key == "Skipped" && source.skipped > 0;
+            let tip = if show_skips {
+                "Review skipped entries".into()
+            } else {
+                format!("{value} · Click to copy")
+            };
+            let display = if show_skips {
+                format!("{value}  ·  Show report…")
+            } else {
+                value.clone()
+            };
             panel = panel.child(
                 row()
                     .gap(px(8.))
                     .child(label(label_key, 12., FAINT).w(px(86.)))
                     .child(
-                        label(value.clone(), 12., TEXT)
+                        label(display, 12., if show_skips { ACCENT } else { TEXT })
                             .flex_1()
                             .id(label_key)
-                            .tooltip(move |_, cx| cx.new(|_| Tip(value.clone())).into()),
+                            .role(Role::Button)
+                            .aria_label(tip.clone())
+                            .cursor_pointer()
+                            .debug_selector(move || format!("catalog-{label_key}"))
+                            .hover(|s| s.text_color(rgb(ACCENT)))
+                            .tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                if show_skips {
+                                    s.command(Cmd::ScanReport(Some(id)), w, cx);
+                                } else {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                                    s.flash(format!("Copied {label_key}"), cx);
+                                }
+                            })),
                     ),
             );
         }
@@ -266,15 +295,23 @@ impl Workspace {
                         .on_click(click(Cmd::Library(library::Action::Card), cx)),
                 )
                 .child(div().flex_1())
-                .child(
-                    button("refresh-source", "Refresh…", "refresh", true)
-                        .on_click(click(Cmd::Refresh, cx)),
-                ),
+                .when(online, |e| {
+                    e.child(
+                        button("refresh-source", "Refresh…", "refresh", true)
+                            .on_click(click(Cmd::Refresh, cx)),
+                    )
+                })
+                .when(!online, |e| {
+                    e.child(
+                        button("browse-source", "Browse", "next", true)
+                            .on_click(click(Cmd::Scope(Scope::Folder(id, PathBuf::new())), cx)),
+                    )
+                }),
         )
     }
 }
 
-pub(super) fn source_path(path: &Path, _cx: &Cx) -> Stateful<Div> {
+pub(super) fn source_path(path: &Path, cx: &Cx) -> Stateful<Div> {
     let value = shell_path(path.into()).display().to_string();
     label(value.clone(), 12., SOFT)
         .text_ellipsis_start()
@@ -283,7 +320,18 @@ pub(super) fn source_path(path: &Path, _cx: &Cx) -> Stateful<Div> {
         .rounded(px(6.))
         .bg(rgb(BASE))
         .id(SharedString::from(value.clone()))
-        .tooltip(move |_, cx| cx.new(|_| Tip(value.clone())).into())
+        .role(Role::Button)
+        .aria_label("Copy catalog path")
+        .cursor_pointer()
+        .hover(|s| s.text_color(rgb(ACCENT)))
+        .on_click(cx.listener({
+            let path = value.clone();
+            move |s, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                s.flash("Catalog path copied", cx);
+            }
+        }))
+        .tooltip(move |_, cx| cx.new(|_| Tip(format!("{value} · Click to copy"))).into())
 }
 
 pub(super) fn relink_panel(plan: &Relink, cx: &Cx) -> Div {

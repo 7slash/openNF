@@ -27,6 +27,7 @@ struct ImageSize {
 unsafe extern "C" {
     fn opennf_watch_volumes(notify: unsafe extern "C" fn(*const c_char, bool));
     fn opennf_finder_tags(path: *const c_char) -> FinderResult;
+    fn opennf_finder_comment(path: *const c_char) -> *mut c_char;
     fn opennf_set_finder_tags(fd: c_int, tags: *const c_char, label: c_int) -> FinderResult;
     fn free(p: *mut c_void);
     fn opennf_image_thumbnail(
@@ -130,6 +131,21 @@ pub fn finder_tags(path: &Path) -> Result<(String, u8)> {
     let path = CString::new(path.as_os_str().as_bytes())?;
     // SAFETY: the bridge borrows the terminated buffer only for this call.
     unsafe { opennf_finder_tags(path.as_ptr()) }.into_result()
+}
+
+pub(crate) fn finder_comment(path: &Path) -> Option<String> {
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: the bridge only borrows the path for the call. A non-null
+    // result is a terminated copy allocated by strdup and owned by us.
+    unsafe {
+        let value = opennf_finder_comment(path.as_ptr());
+        if value.is_null() {
+            return None;
+        }
+        let comment = CStr::from_ptr(value).to_string_lossy().into_owned();
+        free(value.cast());
+        Some(comment)
+    }
 }
 
 /// Write the Finder metadata of a verified original, returning what macOS

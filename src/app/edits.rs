@@ -1,7 +1,9 @@
 //! Serialize catalog writes without waiting for SQLite on the UI thread.
 //! A scan can finish while an edit is in flight. Publish its new snapshot
 //! only after every edit queued against the previous row numbers settles.
+use super::editor::NoteMode;
 use super::*;
+use opennf::browser::distinct_tags;
 use opennf::engine::{Annotation, CollectionEdit};
 use std::collections::VecDeque;
 
@@ -9,7 +11,12 @@ enum EditAction {
     Favorite,
     Rate(u8),
     Set(String, String),
-    Tags(String, bool),
+    Batch {
+        tags: String,
+        remove: bool,
+        mode: NoteMode,
+        note: String,
+    },
 }
 
 struct Delta {
@@ -17,10 +24,23 @@ struct Delta {
     before: Annotation,
     after: Annotation,
 }
-type Patch = Arc<Vec<Delta>>;
+struct Changes {
+    edits: Vec<Delta>,
+    rename: Option<(String, String)>,
+}
+type Patch = Arc<Changes>;
+
+// Many different views can be open when an edit is published. In particular,
+// undoing a merge must leave a pre-existing destination tag open if the user
+// was browsing that tag, rather than the tag that was merged into it.
+struct UndoEntry {
+    patch: Patch,
+    followed_rename: bool,
+}
 
 enum Work {
     Change(Arc<Vec<usize>>, EditAction),
+    Vocabulary(String, Option<String>),
     Undo,
     Redo,
     Collection(CollectionEdit, Arc<Vec<usize>>),
@@ -35,7 +55,7 @@ enum Outcome {
 #[derive(Default)]
 pub(super) struct History {
     pub(super) busy: bool,
-    undo: VecDeque<Patch>,
+    undo: VecDeque<UndoEntry>,
     redo: Vec<Patch>,
     queue: VecDeque<Work>,
 }
@@ -49,17 +69,54 @@ impl History {
     }
 }
 
-fn clean_tags(raw: &str) -> String {
-    let mut seen = HashSet::new();
-    tags(raw)
-        .filter(|tag| seen.insert(tag.to_lowercase()))
-        .collect::<Vec<_>>()
-        .join(", ")
+pub(super) fn clean_tags(raw: &str) -> String {
+    distinct_tags(raw).collect::<Vec<_>>().join(", ")
+}
+
+// Keep global vocabulary edits in the same transaction and undo history as
+// normal edits. In particular a merge must preserve existing uses of the
+// destination tag when undone.
+fn vocabulary(index: &Index, old: String, new: Option<String>) -> Patch {
+    let key = old.to_lowercase();
+    let mut edits = Vec::new();
+    for (idx, item) in index.items.iter().enumerate() {
+        if !tags(&item.tags).any(|t| t.to_lowercase() == key) {
+            continue;
+        }
+        let before = Annotation::from(item);
+        let mut after = before.clone();
+        let updated = tags(&before.tags)
+            .filter_map(|t| {
+                if t.to_lowercase() == key {
+                    new.as_deref()
+                } else {
+                    Some(t)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        after.tags = clean_tags(&updated);
+        if before != after {
+            edits.push(Delta { idx, before, after });
+        }
+    }
+    Arc::new(Changes {
+        edits,
+        rename: new.map(|new| (old, new)),
+    })
 }
 
 fn change(index: &Index, rows: &[usize], edit: EditAction) -> Patch {
     let favorite =
         matches!(edit, EditAction::Favorite) && rows.iter().any(|&i| !index.items[i].favorite);
+    let removals = match &edit {
+        EditAction::Batch {
+            tags: raw,
+            remove: true,
+            ..
+        } => tags(raw).map(str::to_lowercase).collect::<HashSet<_>>(),
+        _ => HashSet::new(),
+    };
     let mut changes = Vec::new();
     for &idx in rows {
         let before = Annotation::from(&index.items[idx]);
@@ -71,21 +128,40 @@ fn change(index: &Index, rows: &[usize], edit: EditAction) -> Patch {
                 after.tags = tags.clone();
                 after.note = note.clone();
             }
-            EditAction::Tags(raw, false) => {
-                after.tags = clean_tags(&format!("{}, {}", before.tags, raw))
-            }
-            EditAction::Tags(raw, true) => {
-                after.tags = tags(&before.tags)
-                    .filter(|t| !tags(raw).any(|r| r.to_lowercase() == t.to_lowercase()))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+            EditAction::Batch {
+                tags: raw,
+                remove,
+                mode,
+                note,
+            } => {
+                if !raw.is_empty() {
+                    after.tags = if *remove {
+                        tags(&before.tags)
+                            .filter(|t| !removals.contains(&t.to_lowercase()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    } else {
+                        clean_tags(&format!("{}, {}", before.tags, raw))
+                    };
+                }
+                match mode {
+                    NoteMode::Keep => (),
+                    NoteMode::Append if !before.note.is_empty() => {
+                        after.note = format!("{} · {note}", before.note)
+                    }
+                    NoteMode::Append | NoteMode::Replace => after.note.clone_from(note),
+                    NoteMode::Clear => after.note.clear(),
+                }
             }
         }
         if before != after {
             changes.push(Delta { idx, before, after });
         }
     }
-    Arc::new(changes)
+    Arc::new(Changes {
+        edits: changes,
+        rename: None,
+    })
 }
 
 fn run(
@@ -96,13 +172,24 @@ fn run(
 ) -> anyhow::Result<(Index, Outcome)> {
     let outcome = match work {
         Work::Change(rows, edit) => Outcome::Changed(change(&index, &rows, edit)),
+        Work::Vocabulary(old, new) => Outcome::Changed(vocabulary(&index, old, new)),
         Work::Undo => Outcome::Undo,
         Work::Redo => Outcome::Redo,
         Work::Collection(edit, rows) => {
             let ids = rows.iter().map(|&idx| index.items[idx].id);
+            let affected = match edit {
+                CollectionEdit::Add(id) | CollectionEdit::Remove(id) => {
+                    let adding = matches!(edit, CollectionEdit::Add(_));
+                    let collection = index.collections.iter().find(|c| c.id == id);
+                    ids.clone()
+                        .filter(|id| collection.is_some_and(|c| c.members.contains(id) != adding))
+                        .count()
+                }
+                _ => rows.len(),
+            };
             let (collections, id) = lib.edit_collection(&edit, ids)?;
             index.collections = Arc::new(collections);
-            return Ok((index, Outcome::Collection(edit, id, rows.len())));
+            return Ok((index, Outcome::Collection(edit, id, affected)));
         }
     };
     let patch = if let Outcome::Changed(patch) = &outcome {
@@ -114,9 +201,10 @@ fn run(
     };
     let undo = matches!(outcome, Outcome::Undo);
     let values = patch
+        .edits
         .iter()
         .map(|d| if undo { &d.before } else { &d.after });
-    for (d, a) in patch.iter().zip(values.clone()) {
+    for (d, a) in patch.edits.iter().zip(values.clone()) {
         let mut item = index.items[d.idx].clone();
         anyhow::ensure!(
             item.id == a.id,
@@ -128,7 +216,7 @@ fn run(
         item.note = a.note.clone();
         index.update_annotation(d.idx, item);
     }
-    if !patch.is_empty() {
+    if !patch.edits.is_empty() {
         lib.annotate_many(values)?;
     }
     Ok((index, outcome))
@@ -148,20 +236,61 @@ impl Workspace {
                         clean_tags(self.tag.read(cx).text()),
                         self.note.read(cx).text().trim().into(),
                     ),
-                    Cmd::BatchTags(remove) => {
-                        let tags = clean_tags(self.tag.read(cx).text());
-                        if tags.is_empty() {
-                            self.flash("Enter a tag first.", cx);
-                            return;
-                        }
-                        EditAction::Tags(tags, remove)
-                    }
+                    Cmd::BatchTags(remove) => EditAction::Batch {
+                        tags: clean_tags(self.tag.read(cx).text()),
+                        remove,
+                        mode: self.editor.mode,
+                        note: self.note.read(cx).text().trim().to_owned(),
+                    },
                     _ => return,
                 };
                 Work::Change(self.selected_rows(), edit)
             }
         };
         self.enqueue(work, cx);
+    }
+
+    pub(super) fn edit_tag(&mut self, old: String, new: Option<String>, cx: &mut Cx) {
+        self.enqueue(Work::Vocabulary(old, new), cx);
+    }
+
+    pub(super) fn tag_selection(&mut self, tag: String, remove: bool, cx: &mut Cx) {
+        self.tag_rows(self.selected_rows(), tag, remove, cx);
+    }
+
+    fn tag_rows(&mut self, rows: Arc<Vec<usize>>, tag: String, remove: bool, cx: &mut Cx) {
+        let action = EditAction::Batch {
+            tags: tag,
+            remove,
+            mode: NoteMode::Keep,
+            note: String::new(),
+        };
+        self.enqueue(Work::Change(rows, action), cx);
+    }
+
+    pub(super) fn organize_drop(
+        &mut self,
+        drag: selection::DragSelection,
+        target: &Scope,
+        cx: &mut Cx,
+    ) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let Some(rows) = drag.rows(&self.index) else {
+            self.flash(
+                "The catalog changed during the drag. Select the items again.",
+                cx,
+            );
+            return;
+        };
+        match target {
+            Scope::Tag(tag) => self.tag_rows(rows, tag.clone(), false, cx),
+            Scope::Collection(id) => {
+                self.enqueue(Work::Collection(CollectionEdit::Add(*id), rows), cx)
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn edit_collection(
@@ -198,7 +327,7 @@ impl Workspace {
             return;
         };
         let previous = match work {
-            Work::Undo => self.history.undo.back().cloned(),
+            Work::Undo => self.history.undo.back().map(|entry| entry.patch.clone()),
             Work::Redo => self.history.redo.last().cloned(),
             _ => None,
         };
@@ -231,20 +360,53 @@ impl Workspace {
     }
 
     fn published(&mut self, outcome: Outcome, cx: &mut Cx) {
+        let rename = match &outcome {
+            Outcome::Changed(patch) => patch.rename.as_ref(),
+            Outcome::Undo => self.history.undo.back().and_then(|entry| {
+                let names = entry.patch.rename.as_ref()?;
+                (entry.followed_rename || self.index.tags.get(&names.1).is_none()).then_some(names)
+            }),
+            Outcome::Redo => self.history.redo.last().and_then(|p| p.rename.as_ref()),
+            _ => None,
+        };
+        let mut followed_rename = false;
+        if let Some((from, to)) = rename
+            && let Scope::Tag(current) = &mut self.loc.scope
+        {
+            let (from, to) = if matches!(outcome, Outcome::Undo) {
+                (to, from)
+            } else {
+                (from, to)
+            };
+            if current.to_lowercase() == from.to_lowercase() {
+                current.clone_from(to);
+                followed_rename = true;
+            }
+        }
         match outcome {
             Outcome::Changed(patch) => {
-                if patch.is_empty() {
+                if patch.edits.is_empty() {
+                    self.flash("No changes needed.", cx);
                     return;
                 }
-                if patch.len() > 1 {
-                    self.flash(format!("Updated {} items", patch.len()), cx);
+                if patch.edits.len() > 1 {
+                    self.flash(format!("Updated {} items", patch.edits.len()), cx);
                 }
                 let redo = std::mem::take(&mut self.history.redo);
-                self.history.undo.push_back(patch);
+                self.history.undo.push_back(UndoEntry {
+                    patch,
+                    followed_rename,
+                });
                 let mut retired = Vec::new();
                 while self.history.undo.len() > 1
                     && (self.history.undo.len() > 50
-                        || self.history.undo.iter().map(|p| p.len()).sum::<usize>() > 50_000)
+                        || self
+                            .history
+                            .undo
+                            .iter()
+                            .map(|entry| entry.patch.edits.len())
+                            .sum::<usize>()
+                            > 50_000)
                 {
                     retired.push(self.history.undo.pop_front().unwrap());
                 }
@@ -256,13 +418,14 @@ impl Workspace {
             Outcome::Undo => {
                 self.history
                     .redo
-                    .push(self.history.undo.pop_back().unwrap());
+                    .push(self.history.undo.pop_back().unwrap().patch);
                 self.flash("Undid catalog edit", cx);
             }
             Outcome::Redo => {
-                self.history
-                    .undo
-                    .push_back(self.history.redo.pop().unwrap());
+                self.history.undo.push_back(UndoEntry {
+                    patch: self.history.redo.pop().unwrap(),
+                    followed_rename,
+                });
                 self.flash("Redid catalog edit", cx);
             }
             Outcome::Collection(edit, id, count) => {

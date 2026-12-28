@@ -18,6 +18,8 @@ use std::{
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
+pub(crate) use macos::finder_comment;
+#[cfg(target_os = "macos")]
 pub(crate) use macos::{
     ImageSource, content_type, decode_jpeg, decode_original, encode_rgb, image_thumbnail,
     jpeg_thumbnail, quick_look, svg_thumbnail, text_thumbnail, thumbnail,
@@ -42,8 +44,18 @@ pub async fn open_with(_: &Path) -> anyhow::Result<bool> {
 
 // This must be distinct from ExternalPaths. GPUI restores the original drag
 // type on reentry, so a drop back into our window won't add a new catalog.
-#[derive(Default)]
-struct Outbound(RefCell<Option<PendingDrag>>);
+pub struct FileDrag<T> {
+    local: RefCell<Option<T>>,
+    pending: RefCell<Option<PendingDrag>>,
+}
+
+impl<T> FileDrag<T> {
+    /// Consume an in-app drop independently of the originals' availability.
+    pub fn take_local(&self) -> Option<T> {
+        self.pending.take();
+        self.local.take()
+    }
+}
 
 struct PendingDrag {
     job: Task<anyhow::Result<FileDragPaths>>,
@@ -100,24 +112,53 @@ pub fn drag_files<E: StatefulInteractiveElement, F>(
 where
     F: FnOnce(&AtomicBool) -> anyhow::Result<Vec<(PathBuf, bool)>> + Send + 'static,
 {
+    drag_items(
+        element,
+        move |cx| {
+            let (label, verify) = prepare(cx)?;
+            Some((label, (), Some(verify)))
+        },
+        report,
+    )
+}
+
+/// One gesture can carry a catalog snapshot inside the app and optionally
+/// offer verified originals to other apps. Capture both at drag start.
+pub fn drag_items<E: StatefulInteractiveElement, T: 'static, F>(
+    element: E,
+    prepare: impl Fn(&App) -> Option<(String, T, Option<F>)> + 'static,
+    report: impl Fn(String, &mut App) + 'static,
+) -> E
+where
+    F: FnOnce(&AtomicBool) -> anyhow::Result<Vec<(PathBuf, bool)>> + Send + 'static,
+{
+    let drag = FileDrag {
+        local: RefCell::new(None),
+        pending: RefCell::new(None),
+    };
     element
-        .on_drag(Outbound::default(), move |drag, _, _, cx| {
-            let Some((label, verify)) = prepare(cx) else {
+        .on_drag(drag, move |drag, _, _, cx| {
+            // A cancelled gesture can leave the source element alive.
+            drag.take_local();
+            let Some((label, local, verify)) = prepare(cx) else {
                 return cx.new(|_| DragLabel("Unavailable".into()));
             };
-            let cancel = Arc::new(AtomicBool::new(false));
-            let cancelled = cancel.clone();
-            let job = cx
-                .background_executor()
-                .spawn_with_priority(Priority::High, async move {
-                    verify(&cancelled).map(FileDragPaths::new)
-                });
-            drag.0.replace(Some(PendingDrag { job, cancel }));
+            drag.local.replace(Some(local));
+            if let Some(verify) = verify {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let cancelled = cancel.clone();
+                let job = cx
+                    .background_executor()
+                    .spawn_with_priority(Priority::High, async move {
+                        verify(&cancelled).map(FileDragPaths::new)
+                    });
+                drag.pending.replace(Some(PendingDrag { job, cancel }));
+            }
             cx.new(|_| DragLabel(label))
         })
-        .external_drag_payload(move |drag: &Outbound, _, cx| {
+        .external_drag_payload(move |drag: &FileDrag<T>, _, cx| {
             let result = drag
-                .0
+                .pending
                 .take()
                 .ok_or_else(|| anyhow::anyhow!("Select online originals and try again."))
                 .and_then(|pending| pending.resolve(cx));
